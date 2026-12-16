@@ -62,6 +62,7 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -307,21 +308,7 @@ fun ReaderScreen(
             )
         } else {
             BoxWithConstraints(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .pointerInput(Unit) {
-                        detectTapGestures(
-                            onTap = { offset ->
-                                val width = size.width.toFloat().coerceAtLeast(1f)
-                                val fractionX = offset.x / width
-                                when {
-                                    fractionX < 0.35f -> viewModel.stepBackward()
-                                    fractionX > 0.65f -> viewModel.stepForward()
-                                    else -> viewModel.toggleHud()
-                                }
-                            },
-                        )
-                    },
+                modifier = Modifier.fillMaxSize(),
             ) {
                 val viewportW = constraints.maxWidth.toFloat().coerceAtLeast(1f)
                 val viewportH = constraints.maxHeight.toFloat().coerceAtLeast(1f)
@@ -340,6 +327,19 @@ fun ReaderScreen(
                 val drawnH = if (hasValidPage) pageBmp!!.height * fitScale else viewportH
                 val pageLeft = (viewportW - drawnW) / 2f
                 val pageTop = (viewportH - drawnH) / 2f
+
+                val latestHasValidPage by rememberUpdatedState(hasValidPage)
+                val latestPageLeft by rememberUpdatedState(pageLeft)
+                val latestPageTop by rememberUpdatedState(pageTop)
+                val latestDrawnW by rememberUpdatedState(drawnW)
+                val latestDrawnH by rememberUpdatedState(drawnH)
+                val latestViewportW by rememberUpdatedState(viewportW)
+                val latestViewportH by rememberUpdatedState(viewportH)
+                val latestPageBubbles by rememberUpdatedState(pageBubbles)
+                val latestActiveBubble by rememberUpdatedState(activeBubble)
+                val latestActiveBubbleIndex by rememberUpdatedState(activeBubbleIndex)
+                val latestBubbleZoomEnabled by rememberUpdatedState(bubbleZoomEnabled)
+                val latestPreferredMagnification by rememberUpdatedState(preferredMagnification)
 
                 val topStop = if (!hasValidPage || pageTop <= 1f) {
                     0f
@@ -364,7 +364,70 @@ fun ReaderScreen(
                                     1f to animatedBottomColor,
                                 ),
                             ),
-                        ),
+                        )
+                        .pointerInput(Unit) {
+                            detectTapGestures(
+                                onTap = { offset ->
+                                    val currentActive = latestActiveBubble
+                                    if (currentActive != null && latestHasValidPage) {
+                                        val overlayBounds = computeBubbleZoomOverlayBounds(
+                                            origLeft = latestPageLeft + currentActive.normLeft * latestDrawnW,
+                                            origTop = latestPageTop + currentActive.normTop * latestDrawnH,
+                                            origWidth = (currentActive.normRight - currentActive.normLeft) * latestDrawnW,
+                                            origHeight = (currentActive.normBottom - currentActive.normTop) * latestDrawnH,
+                                            viewportWidth = latestViewportW,
+                                            viewportHeight = latestViewportH,
+                                            preferredMagnification = latestPreferredMagnification,
+                                        )
+                                        val tappedInsideOverlay =
+                                            offset.x in overlayBounds.left..(overlayBounds.left + overlayBounds.width) &&
+                                                offset.y in overlayBounds.top..(overlayBounds.top + overlayBounds.height)
+                                        if (tappedInsideOverlay) {
+                                            viewModel.dismissActiveBubble()
+                                            return@detectTapGestures
+                                        }
+                                    }
+
+                                    if (
+                                        latestBubbleZoomEnabled &&
+                                        latestHasValidPage &&
+                                        latestPageBubbles.isNotEmpty() &&
+                                        offset.x in latestPageLeft..(latestPageLeft + latestDrawnW) &&
+                                        offset.y in latestPageTop..(latestPageTop + latestDrawnH)
+                                    ) {
+                                        val normX = ((offset.x - latestPageLeft) / latestDrawnW).coerceIn(0f, 1f)
+                                        val normY = ((offset.y - latestPageTop) / latestDrawnH).coerceIn(0f, 1f)
+                                        val tappedIdx = WebtoonStripPlanner.findTappedBubble(
+                                            bubbles = latestPageBubbles,
+                                            tapNormX = normX,
+                                            tapNormY = normY,
+                                        )
+                                        if (tappedIdx != null) {
+                                            if (tappedIdx == latestActiveBubbleIndex) {
+                                                viewModel.dismissActiveBubble()
+                                            } else {
+                                                viewModel.focusBubble(tappedIdx)
+                                            }
+                                            return@detectTapGestures
+                                        }
+                                    }
+
+                                    val width = size.width.toFloat().coerceAtLeast(1f)
+                                    val fractionX = offset.x / width
+                                    when {
+                                        fractionX < 0.35f -> viewModel.stepBackward()
+                                        fractionX > 0.65f -> viewModel.stepForward()
+                                        else -> {
+                                            if (currentActive != null) {
+                                                viewModel.dismissActiveBubble()
+                                            } else {
+                                                viewModel.toggleHud()
+                                            }
+                                        }
+                                    }
+                                },
+                            )
+                        },
                 )
 
                 if (hasValidPage) {

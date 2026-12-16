@@ -284,9 +284,74 @@ fun WebtoonReaderView(
         val latestSlices by rememberUpdatedState(slices)
         val latestSidePaddingPx by rememberUpdatedState(sidePaddingPx)
         val latestStripWidthPx by rememberUpdatedState(stripWidthPx)
+        val latestPreferredMagnification by rememberUpdatedState(preferredMagnification)
+
+        fun findTappedBubbleAt(tapOffset: Offset): Pair<Int, Int>? {
+            if (!latestBubbleZoomEnabled) return null
+            val contentX = ((tapOffset.x - viewportW * 0.5f) - panX) / zoomScale + viewportW * 0.5f
+            val contentY = (tapOffset.y - viewportH * 0.5f) / zoomScale + viewportH * 0.5f
+            val localXInStrip = contentX - latestSidePaddingPx
+            if (localXInStrip !in 0f..latestStripWidthPx) return null
+            val info = listState.layoutInfo
+            val viewportOffsetY = info.viewportStartOffset + contentY
+            val hitItem = info.visibleItemsInfo.firstOrNull { item ->
+                viewportOffsetY >= item.offset && viewportOffsetY <= item.offset + item.size
+            }
+            val hitSlice = hitItem?.let { latestSlices.getOrNull(it.index) }
+            if (hitItem != null && hitSlice != null && hitItem.size > 0) {
+                val normX = (localXInStrip / latestStripWidthPx).coerceIn(0f, 1f)
+                val localYFrac = ((viewportOffsetY - hitItem.offset) / hitItem.size.toFloat()).coerceIn(0f, 1f)
+                val normY = hitSlice.normTop + (hitSlice.normBottom - hitSlice.normTop) * localYFrac
+                val pageBubbles = latestBubblesByPage[hitSlice.pageIndex] ?: emptyList()
+                val tappedBubbleIdx = WebtoonStripPlanner.findTappedBubble(pageBubbles, normX, normY)
+                if (tappedBubbleIdx != null) {
+                    return hitSlice.pageIndex to tappedBubbleIdx
+                }
+            }
+            return null
+        }
 
         fun handleSingleTap(tapOffset: Offset) {
-            if (latestActiveBubble != null) {
+            val currentActive = latestActiveBubble
+            if (currentActive != null) {
+                val bubbleOrigin = computeWebtoonBubbleOriginRect(
+                    bubble = currentActive,
+                    slices = latestSlices,
+                    listState = listState,
+                    sidePaddingPx = latestSidePaddingPx,
+                    stripWidthPx = latestStripWidthPx,
+                    viewportW = viewportW,
+                    viewportH = viewportH,
+                    zoomScale = zoomScale,
+                    panX = panX,
+                )
+                val overlayBounds = computeBubbleZoomOverlayBounds(
+                    origLeft = bubbleOrigin.left,
+                    origTop = bubbleOrigin.top,
+                    origWidth = bubbleOrigin.width,
+                    origHeight = bubbleOrigin.height,
+                    viewportWidth = viewportW,
+                    viewportHeight = viewportH,
+                    preferredMagnification = latestPreferredMagnification,
+                )
+                val tappedInsideOverlay =
+                    tapOffset.x in overlayBounds.left..(overlayBounds.left + overlayBounds.width) &&
+                        tapOffset.y in overlayBounds.top..(overlayBounds.top + overlayBounds.height)
+                if (tappedInsideOverlay) {
+                    onDismissBubble()
+                    return
+                }
+                val tappedBubble = findTappedBubbleAt(tapOffset)
+                if (tappedBubble != null) {
+                    val (hitPage, hitIdx) = tappedBubble
+                    val hitEntity = latestBubblesByPage[hitPage]?.getOrNull(hitIdx)
+                    if (hitEntity?.id == currentActive.id) {
+                        onDismissBubble()
+                    } else {
+                        onTapBubble(hitPage, hitIdx)
+                    }
+                    return
+                }
                 val xFrac = tapOffset.x / viewportW
                 when {
                     xFrac < 0.35f -> onStepBubble(false)
@@ -296,29 +361,10 @@ fun WebtoonReaderView(
                 return
             }
 
-            if (latestBubbleZoomEnabled) {
-                val contentX = ((tapOffset.x - viewportW * 0.5f) - panX) / zoomScale + viewportW * 0.5f
-                val contentY = (tapOffset.y - viewportH * 0.5f) / zoomScale + viewportH * 0.5f
-                val localXInStrip = contentX - latestSidePaddingPx
-                if (localXInStrip in 0f..latestStripWidthPx) {
-                    val info = listState.layoutInfo
-                    val viewportOffsetY = info.viewportStartOffset + contentY
-                    val hitItem = info.visibleItemsInfo.firstOrNull { item ->
-                        viewportOffsetY >= item.offset && viewportOffsetY <= item.offset + item.size
-                    }
-                    val hitSlice = hitItem?.let { latestSlices.getOrNull(it.index) }
-                    if (hitItem != null && hitSlice != null && hitItem.size > 0) {
-                        val normX = (localXInStrip / latestStripWidthPx).coerceIn(0f, 1f)
-                        val localYFrac = ((viewportOffsetY - hitItem.offset) / hitItem.size.toFloat()).coerceIn(0f, 1f)
-                        val normY = hitSlice.normTop + (hitSlice.normBottom - hitSlice.normTop) * localYFrac
-                        val pageBubbles = latestBubblesByPage[hitSlice.pageIndex] ?: emptyList()
-                        val tappedBubbleIdx = WebtoonStripPlanner.findTappedBubble(pageBubbles, normX, normY)
-                        if (tappedBubbleIdx != null) {
-                            onTapBubble(hitSlice.pageIndex, tappedBubbleIdx)
-                            return
-                        }
-                    }
-                }
+            val tappedBubble = findTappedBubbleAt(tapOffset)
+            if (tappedBubble != null) {
+                onTapBubble(tappedBubble.first, tappedBubble.second)
+                return
             }
 
             when (WebtoonStripPlanner.computeWebtoonTapAction(tapOffset.y / viewportH)) {

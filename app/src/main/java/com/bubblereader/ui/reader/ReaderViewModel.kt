@@ -285,6 +285,20 @@ class ReaderViewModel(
         }
     }
 
+    fun focusBubble(bubbleIndex: Int) {
+        if (!_bubbleZoomEnabled.value) return
+        val page = _currentPage.value
+        val pageBubbles = bubblesByPage.value[page] ?: emptyList()
+        if (bubbleIndex !in pageBubbles.indices) return
+        if (_activeBubbleIndex.value == bubbleIndex) {
+            dismissActiveBubble()
+            return
+        }
+        _hudVisible.value = false
+        _activeBubbleIndex.value = bubbleIndex
+        prewarmNextBubble(page, bubbleIndex)
+    }
+
     fun dismissActiveBubble() {
         if (_activeBubbleIndex.value != ReaderNavigator.OVERVIEW_BUBBLE_INDEX) {
             _activeBubbleIndex.value = ReaderNavigator.OVERVIEW_BUBBLE_INDEX

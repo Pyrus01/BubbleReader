@@ -39,6 +39,43 @@ import kotlin.math.abs
 import kotlin.math.min
 import kotlin.math.roundToInt
 
+internal fun computeBubbleZoomOverlayBounds(
+    origLeft: Float,
+    origTop: Float,
+    origWidth: Float,
+    origHeight: Float,
+    viewportWidth: Float,
+    viewportHeight: Float,
+    preferredMagnification: Float,
+): ScreenRect {
+    val safeOrigW = origWidth.coerceAtLeast(1f)
+    val safeOrigH = origHeight.coerceAtLeast(1f)
+    val maxScaleW = (viewportWidth * 0.92f) / safeOrigW
+    val maxScaleH = (viewportHeight * 0.82f) / safeOrigH
+    val targetScale = min(preferredMagnification, min(maxScaleW, maxScaleH)).coerceAtLeast(1f)
+
+    val targetW = safeOrigW * targetScale
+    val targetH = safeOrigH * targetScale
+
+    val origCx = origLeft + safeOrigW / 2f
+    val origCy = origTop + safeOrigH / 2f
+
+    val minCx = targetW / 2f + viewportWidth * 0.04f
+    val maxCx = viewportWidth - targetW / 2f - viewportWidth * 0.04f
+    val targetCx = if (minCx <= maxCx) origCx.coerceIn(minCx, maxCx) else viewportWidth / 2f
+
+    val minCy = targetH / 2f + viewportHeight * 0.09f
+    val maxCy = viewportHeight - targetH / 2f - viewportHeight * 0.09f
+    val targetCy = if (minCy <= maxCy) origCy.coerceIn(minCy, maxCy) else viewportHeight / 2f
+
+    return ScreenRect(
+        left = targetCx - targetW / 2f,
+        top = targetCy - targetH / 2f,
+        width = targetW,
+        height = targetH,
+    )
+}
+
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun BubbleZoomOverlay(
@@ -72,23 +109,23 @@ fun BubbleZoomOverlay(
 
     val safeOrigW = origWidth.coerceAtLeast(1f)
     val safeOrigH = origHeight.coerceAtLeast(1f)
-    val maxScaleW = (viewportWidth * 0.92f) / safeOrigW
-    val maxScaleH = (viewportHeight * 0.82f) / safeOrigH
-    val targetScale = min(preferredMagnification, min(maxScaleW, maxScaleH)).coerceAtLeast(1f)
-
-    val targetW = safeOrigW * targetScale
-    val targetH = safeOrigH * targetScale
+    val targetBounds = computeBubbleZoomOverlayBounds(
+        origLeft = origLeft,
+        origTop = origTop,
+        origWidth = safeOrigW,
+        origHeight = safeOrigH,
+        viewportWidth = viewportWidth,
+        viewportHeight = viewportHeight,
+        preferredMagnification = preferredMagnification,
+    )
+    val targetW = targetBounds.width
+    val targetH = targetBounds.height
+    val targetScale = (targetW / safeOrigW).coerceAtLeast(1f)
 
     val origCx = origLeft + safeOrigW / 2f
     val origCy = origTop + safeOrigH / 2f
-
-    val minCx = targetW / 2f + viewportWidth * 0.04f
-    val maxCx = viewportWidth - targetW / 2f - viewportWidth * 0.04f
-    val targetCx = if (minCx <= maxCx) origCx.coerceIn(minCx, maxCx) else viewportWidth / 2f
-
-    val minCy = targetH / 2f + viewportHeight * 0.09f
-    val maxCy = viewportHeight - targetH / 2f - viewportHeight * 0.09f
-    val targetCy = if (minCy <= maxCy) origCy.coerceIn(minCy, maxCy) else viewportHeight / 2f
+    val targetCx = targetBounds.left + targetW / 2f
+    val targetCy = targetBounds.top + targetH / 2f
 
     val popProgress = remember(activeBubble.id) { Animatable(0f) }
 
