@@ -1,0 +1,163 @@
+package com.bubblereader.comic
+
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.BitmapRegionDecoder
+import android.graphics.Rect
+import android.os.Build
+import java.io.File
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import java.util.zip.ZipEntry
+import java.util.zip.ZipFile
+import kotlin.math.max
+import kotlin.math.roundToInt
+
+class CbzPageSource(file: File) : ComicPageSource {
+    private val zipFile = ZipFile(file)
+    private val imageEntries: List<ZipEntry> = zipFile.entries()
+        .asSequence()
+        .filter { entry -> !entry.isDirectory && isSupportedImageEntry(entry.name) }
+        .sortedWith(compareBy(NaturalSortComparator) { it.name })
+        .toList()
+    private val dimensionsCache = ConcurrentHashMap<Int, PageDimensions>()
+
+    override val pageCount: Int
+        get() = imageEntries.size
+
+    override fun getPageDimensions(pageIndex: Int): PageDimensions? {
+        if (pageIndex !in imageEntries.indices) return null
+        dimensionsCache[pageIndex]?.let { return it }
+
+        val entry = imageEntries[pageIndex]
+        val opts = BitmapFactory.Options().apply {
+            inJustDecodeBounds = true
+        }
+        runCatching {
+            zipFile.getInputStream(entry).use { stream ->
+                BitmapFactory.decodeStream(stream, null, opts)
+            }
+        }
+        if (opts.outWidth <= 0 || opts.outHeight <= 0) return null
+        return PageDimensions(opts.outWidth, opts.outHeight).also {
+            dimensionsCache[pageIndex] = it
+        }
+    }
+
+    override fun decodePage(pageIndex: Int, maxDimension: Int): Bitmap? {
+        if (pageIndex !in imageEntries.indices) return null
+        val entry = imageEntries[pageIndex]
+        val dims = getPageDimensions(pageIndex) ?: return null
+        val sampleSize = computeInSampleSize(dims.width, dims.height, maxDimension)
+        val decodeOpts = BitmapFactory.Options().apply {
+            inSampleSize = sampleSize
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        val decoded = zipFile.getInputStream(entry).use { stream ->
+            BitmapFactory.decodeStream(stream, null, decodeOpts)
+        } ?: return null
+
+        val maxSide = max(decoded.width, decoded.height)
+        if (maxDimension <= 0 || maxSide <= maxDimension) {
+            return decoded
+        }
+        val scale = maxDimension.toFloat() / maxSide.toFloat()
+        val targetW = (decoded.width * scale).roundToInt().coerceAtLeast(1)
+        val targetH = (decoded.height * scale).roundToInt().coerceAtLeast(1)
+        val scaled = Bitmap.createScaledBitmap(decoded, targetW, targetH, true)
+        if (scaled !== decoded) {
+            decoded.recycle()
+        }
+        return scaled
+    }
+
+    override fun decodePageRegion(
+        pageIndex: Int,
+        srcTop: Int,
+        srcBottom: Int,
+        maxWidth: Int,
+    ): Bitmap? {
+        if (pageIndex !in imageEntries.indices) return null
+        val dims = getPageDimensions(pageIndex) ?: return null
+        val clampedTop = srcTop.coerceIn(0, (dims.height - 1).coerceAtLeast(0))
+        val clampedBottom = srcBottom.coerceIn(clampedTop + 1, dims.height)
+        val regionRect = Rect(0, clampedTop, dims.width, clampedBottom)
+        val regionSample = computeWidthSampleSize(dims.width, maxWidth)
+
+        val regionBitmap = runCatching {
+            zipFile.getInputStream(imageEntries[pageIndex]).use { stream ->
+                val decoder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    BitmapRegionDecoder.newInstance(stream)
+                } else {
+                    @Suppress("DEPRECATION")
+                    BitmapRegionDecoder.newInstance(stream, false)
+                }
+                if (decoder == null) {
+                    null
+                } else {
+                    try {
+                        val opts = BitmapFactory.Options().apply {
+                            inSampleSize = regionSample
+                            inPreferredConfig = Bitmap.Config.ARGB_8888
+                        }
+                        decoder.decodeRegion(regionRect, opts)
+                    } finally {
+                        decoder.recycle()
+                    }
+                }
+            }
+        }.getOrNull() ?: return super.decodePageRegion(pageIndex, srcTop, srcBottom, maxWidth)
+
+        if (maxWidth <= 0 || regionBitmap.width <= maxWidth) {
+            return regionBitmap
+        }
+        val scale = maxWidth.toFloat() / regionBitmap.width.toFloat()
+        val targetH = (regionBitmap.height * scale).roundToInt().coerceAtLeast(1)
+        val scaled = Bitmap.createScaledBitmap(regionBitmap, maxWidth, targetH, true)
+        if (scaled !== regionBitmap) {
+            regionBitmap.recycle()
+        }
+        return scaled
+    }
+
+    override fun close() {
+        dimensionsCache.clear()
+        zipFile.close()
+    }
+
+    companion object {
+        private val SUPPORTED_EXTENSIONS = setOf("jpg", "jpeg", "png", "webp")
+
+        fun isSupportedImageEntry(entryName: String): Boolean {
+            val normalized = entryName.replace('\\', '/')
+            if (normalized.startsWith("__MACOSX/") || normalized.contains("/__MACOSX/")) {
+                return false
+            }
+            val fileName = normalized.substringAfterLast('/')
+            if (fileName.isBlank() || fileName.startsWith(".")) {
+                return false
+            }
+            val ext = fileName.substringAfterLast('.', "").lowercase(Locale.ROOT)
+            return ext in SUPPORTED_EXTENSIONS
+        }
+
+        fun computeInSampleSize(width: Int, height: Int, maxDimension: Int): Int {
+            if (maxDimension <= 0) return 1
+            var sampleSize = 1
+            val maxSide = max(width, height)
+            while (maxSide / (sampleSize * 2) >= maxDimension) {
+                sampleSize *= 2
+            }
+            return sampleSize.coerceAtLeast(1)
+        }
+
+        fun computeWidthSampleSize(width: Int, maxWidth: Int): Int {
+            if (maxWidth <= 0) return 1
+            var sampleSize = 1
+            while (width / (sampleSize * 2) >= maxWidth) {
+                sampleSize *= 2
+            }
+            return sampleSize.coerceAtLeast(1)
+        }
+    }
+}

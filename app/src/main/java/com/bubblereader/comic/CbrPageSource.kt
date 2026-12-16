@@ -1,0 +1,316 @@
+package com.bubblereader.comic
+
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.BitmapRegionDecoder
+import android.graphics.Rect
+import android.os.Build
+import android.os.ParcelFileDescriptor
+import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
+import java.nio.charset.StandardCharsets
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import java.util.zip.ZipFile
+import kotlin.math.max
+import kotlin.math.roundToInt
+import me.zhanghai.android.libarchive.Archive
+import me.zhanghai.android.libarchive.ArchiveEntry
+
+class CbrPageSource(
+    private val archiveFile: File,
+    cacheRootDir: File? = null,
+) : ComicPageSource {
+    private val pageFiles: List<File>
+    private val dimensionsCache = ConcurrentHashMap<Int, PageDimensions>()
+
+    init {
+        val baseCacheDir = cacheRootDir ?: File(
+            archiveFile.parentFile ?: File(System.getProperty("java.io.tmpdir") ?: "/tmp"),
+            CACHE_SUBDIR,
+        )
+        val comicCacheDir = cacheDirFor(baseCacheDir, archiveFile)
+        pageFiles = ensureExtractedPages(archiveFile, comicCacheDir)
+    }
+
+    override val pageCount: Int
+        get() = pageFiles.size
+
+    override fun getPageDimensions(pageIndex: Int): PageDimensions? {
+        if (pageIndex !in pageFiles.indices) return null
+        dimensionsCache[pageIndex]?.let { return it }
+
+        val pageFile = pageFiles[pageIndex]
+        if (!pageFile.exists()) return null
+
+        val opts = BitmapFactory.Options().apply {
+            inJustDecodeBounds = true
+        }
+        BitmapFactory.decodeFile(pageFile.absolutePath, opts)
+        if (opts.outWidth <= 0 || opts.outHeight <= 0) return null
+        return PageDimensions(opts.outWidth, opts.outHeight).also {
+            dimensionsCache[pageIndex] = it
+        }
+    }
+
+    override fun decodePage(pageIndex: Int, maxDimension: Int): Bitmap? {
+        if (pageIndex !in pageFiles.indices) return null
+        val pageFile = pageFiles[pageIndex]
+        if (!pageFile.exists()) return null
+        val dims = getPageDimensions(pageIndex) ?: return null
+
+        val sampleSize = CbzPageSource.computeInSampleSize(dims.width, dims.height, maxDimension)
+        val decodeOpts = BitmapFactory.Options().apply {
+            inSampleSize = sampleSize
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        val decoded = BitmapFactory.decodeFile(pageFile.absolutePath, decodeOpts) ?: return null
+
+        val maxSide = max(decoded.width, decoded.height)
+        if (maxDimension <= 0 || maxSide <= maxDimension) {
+            return decoded
+        }
+        val scale = maxDimension.toFloat() / maxSide.toFloat()
+        val targetW = (decoded.width * scale).roundToInt().coerceAtLeast(1)
+        val targetH = (decoded.height * scale).roundToInt().coerceAtLeast(1)
+        val scaled = Bitmap.createScaledBitmap(decoded, targetW, targetH, true)
+        if (scaled !== decoded) {
+            decoded.recycle()
+        }
+        return scaled
+    }
+
+    override fun decodePageRegion(
+        pageIndex: Int,
+        srcTop: Int,
+        srcBottom: Int,
+        maxWidth: Int,
+    ): Bitmap? {
+        if (pageIndex !in pageFiles.indices) return null
+        val pageFile = pageFiles[pageIndex]
+        if (!pageFile.exists()) return null
+        val dims = getPageDimensions(pageIndex) ?: return null
+
+        val clampedTop = srcTop.coerceIn(0, (dims.height - 1).coerceAtLeast(0))
+        val clampedBottom = srcBottom.coerceIn(clampedTop + 1, dims.height)
+        val regionRect = Rect(0, clampedTop, dims.width, clampedBottom)
+        val regionSample = CbzPageSource.computeWidthSampleSize(dims.width, maxWidth)
+
+        val regionBitmap = runCatching {
+            val decoder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                BitmapRegionDecoder.newInstance(pageFile.absolutePath)
+            } else {
+                @Suppress("DEPRECATION")
+                BitmapRegionDecoder.newInstance(pageFile.absolutePath, false)
+            }
+            if (decoder == null) {
+                null
+            } else {
+                try {
+                    val opts = BitmapFactory.Options().apply {
+                        inSampleSize = regionSample
+                        inPreferredConfig = Bitmap.Config.ARGB_8888
+                    }
+                    decoder.decodeRegion(regionRect, opts)
+                } finally {
+                    decoder.recycle()
+                }
+            }
+        }.getOrNull() ?: return super.decodePageRegion(pageIndex, srcTop, srcBottom, maxWidth)
+
+        if (maxWidth <= 0 || regionBitmap.width <= maxWidth) {
+            return regionBitmap
+        }
+        val scale = maxWidth.toFloat() / regionBitmap.width.toFloat()
+        val targetH = (regionBitmap.height * scale).roundToInt().coerceAtLeast(1)
+        val scaled = Bitmap.createScaledBitmap(regionBitmap, maxWidth, targetH, true)
+        if (scaled !== regionBitmap) {
+            regionBitmap.recycle()
+        }
+        return scaled
+    }
+
+    override fun close() {
+        dimensionsCache.clear()
+    }
+
+    companion object {
+        const val CACHE_SUBDIR = "cbr_pages"
+        private const val COMPLETE_MARKER = ".complete"
+        private const val BLOCK_SIZE = 65536L
+
+        fun cacheDirFor(cacheRootDir: File, archiveFile: File): File {
+            val safeName = archiveFile.nameWithoutExtension
+                .replace(Regex("[^A-Za-z0-9._-]"), "_")
+                .take(48)
+                .ifBlank { "comic" }
+            val key = "${safeName}_${archiveFile.length()}_${archiveFile.lastModified()}"
+            return File(File(cacheRootDir, CACHE_SUBDIR), key)
+        }
+
+        fun clearCacheForFile(cacheRootDir: File, archiveFile: File) {
+            val dir = cacheDirFor(cacheRootDir, archiveFile)
+            if (dir.exists()) {
+                dir.deleteRecursively()
+            }
+        }
+
+        internal fun ensureExtractedPages(archiveFile: File, targetDir: File): List<File> {
+            val marker = File(targetDir, COMPLETE_MARKER)
+            if (marker.exists() && targetDir.isDirectory) {
+                val existing = listExtractedPageFiles(targetDir)
+                if (existing.isNotEmpty()) {
+                    return existing
+                }
+            }
+
+            if (targetDir.exists()) {
+                targetDir.deleteRecursively()
+            }
+            targetDir.mkdirs()
+
+            val extracted = try {
+                extractWithLibArchive(archiveFile, targetDir)
+            } catch (libArchiveError: Throwable) {
+                targetDir.listFiles()?.forEach { it.deleteRecursively() }
+                try {
+                    extractWithFallback(archiveFile, targetDir)
+                } catch (fallbackError: Throwable) {
+                    targetDir.deleteRecursively()
+                    val message = libArchiveError.message ?: fallbackError.message
+                    throw IOException("Unable to open CBR archive ($message)", fallbackError)
+                }
+            }
+
+            if (extracted.isEmpty()) {
+                targetDir.deleteRecursively()
+                return emptyList()
+            }
+
+            val ordered = extracted
+                .sortedWith(compareBy(NaturalSortComparator) { it.first })
+                .mapIndexed { index, (entryName, tempFile) ->
+                    val ext = entryName.substringAfterLast('.', "img").lowercase(Locale.US)
+                    val finalFile = File(targetDir, String.format(Locale.US, "page_%05d.%s", index, ext))
+                    if (!tempFile.renameTo(finalFile)) {
+                        tempFile.copyTo(finalFile, overwrite = true)
+                        tempFile.delete()
+                    }
+                    finalFile
+                }
+
+            marker.createNewFile()
+            return ordered
+        }
+
+        private fun listExtractedPageFiles(dir: File): List<File> {
+            return dir.listFiles()
+                ?.filter { it.isFile && it.name.startsWith("page_") }
+                ?.sortedWith(compareBy(NaturalSortComparator) { it.name })
+                ?: emptyList()
+        }
+
+        private fun extractWithLibArchive(archiveFile: File, targetDir: File): List<Pair<String, File>> {
+            val archive = Archive.readNew()
+            var opened = false
+            val extracted = mutableListOf<Pair<String, File>>()
+            try {
+                Archive.readSupportFilterAll(archive)
+                Archive.readSupportFormatAll(archive)
+                val pathBytes = archiveFile.absolutePath.toByteArray(StandardCharsets.UTF_8)
+                Archive.readOpenFileName(archive, pathBytes, BLOCK_SIZE)
+                opened = true
+                var tempIndex = 0
+                while (true) {
+                    val entry = Archive.readNextHeader(archive)
+                    if (entry == 0L) break
+
+                    val fileType = ArchiveEntry.filetype(entry)
+                    val isDir = (fileType and 0xF000) == 0x4000
+                    val entryName = ArchiveEntry.pathnameUtf8(entry)
+                        ?: ArchiveEntry.pathname(entry)?.toString(StandardCharsets.UTF_8)
+                        ?: ""
+
+                    if (isDir || !CbzPageSource.isSupportedImageEntry(entryName)) {
+                        Archive.readDataSkip(archive)
+                    } else {
+                        val tmpOut = File(targetDir, "tmp_${tempIndex++}.bin")
+                        ParcelFileDescriptor.open(
+                            tmpOut,
+                            ParcelFileDescriptor.MODE_WRITE_ONLY or
+                                ParcelFileDescriptor.MODE_CREATE or
+                                ParcelFileDescriptor.MODE_TRUNCATE,
+                        ).use { pfd ->
+                            Archive.readDataIntoFd(archive, pfd.fd)
+                        }
+                        if (tmpOut.length() > 0) {
+                            extracted.add(entryName to tmpOut)
+                        } else {
+                            tmpOut.delete()
+                        }
+                    }
+                }
+                return extracted
+            } finally {
+                if (opened) {
+                    runCatching { Archive.readClose(archive) }
+                }
+                runCatching { Archive.readFree(archive) }
+            }
+        }
+
+        private fun extractWithFallback(archiveFile: File, targetDir: File): List<Pair<String, File>> {
+            if (ComicFormatDetector.detectFromFile(archiveFile) == ComicFormatDetector.FORMAT_CBZ) {
+                return extractWithZip(archiveFile, targetDir)
+            }
+            val extracted = mutableListOf<Pair<String, File>>()
+            com.github.junrar.Archive(archiveFile).use { rar ->
+                var tempIndex = 0
+                while (true) {
+                    val header = rar.nextFileHeader() ?: break
+                    if (!header.isDirectory) {
+                        val entryName = (header.fileName ?: "").replace('\\', '/')
+                        if (CbzPageSource.isSupportedImageEntry(entryName)) {
+                            val tmpOut = File(targetDir, "tmp_${tempIndex++}.bin")
+                            FileOutputStream(tmpOut).use { out ->
+                                rar.extractFile(header, out)
+                            }
+                            if (tmpOut.length() > 0) {
+                                extracted.add(entryName to tmpOut)
+                            } else {
+                                tmpOut.delete()
+                            }
+                        }
+                    }
+                }
+            }
+            return extracted
+        }
+
+        private fun extractWithZip(archiveFile: File, targetDir: File): List<Pair<String, File>> {
+            val extracted = mutableListOf<Pair<String, File>>()
+            ZipFile(archiveFile).use { zip ->
+                var tempIndex = 0
+                val entries = zip.entries()
+                while (entries.hasMoreElements()) {
+                    val entry = entries.nextElement()
+                    if (!entry.isDirectory && CbzPageSource.isSupportedImageEntry(entry.name)) {
+                        val tmpOut = File(targetDir, "tmp_${tempIndex++}.bin")
+                        zip.getInputStream(entry).use { input ->
+                            FileOutputStream(tmpOut).use { output ->
+                                input.copyTo(output, bufferSize = 32768)
+                            }
+                        }
+                        if (tmpOut.length() > 0) {
+                            extracted.add(entry.name to tmpOut)
+                        } else {
+                            tmpOut.delete()
+                        }
+                    }
+                }
+            }
+            return extracted
+        }
+    }
+}
