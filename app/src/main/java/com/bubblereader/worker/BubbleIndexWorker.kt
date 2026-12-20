@@ -1,10 +1,14 @@
 package com.bubblereader.worker
 
+import android.Manifest
+import android.app.ForegroundServiceStartNotAllowedException
+import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.os.Build
@@ -12,12 +16,15 @@ import android.os.Process
 import android.os.SystemClock
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import androidx.room.withTransaction
 import androidx.work.CoroutineWorker
 import androidx.work.ForegroundInfo
 import androidx.work.WorkerParameters
+import com.bubblereader.BubbleReaderApplication
 import com.bubblereader.MainActivity
 import com.bubblereader.R
+import com.bubblereader.comic.CbrPageSource
 import com.bubblereader.comic.ComicPageSourceFactory
 import com.bubblereader.data.db.BubbleDao
 import com.bubblereader.data.db.BubbleEntity
@@ -77,21 +84,32 @@ class BubbleIndexWorker(
             val db = BubbleReaderDatabase.getInstance(applicationContext)
             val comicDao = db.comicDao()
             val bubbleDao = db.bubbleDao()
-            val modelRepository = ModelRepository(applicationContext)
+            val modelRepository = (applicationContext as? BubbleReaderApplication)?.modelRepository
+                ?: ModelRepository(applicationContext)
             val detectorManager = BubbleDetectorManager(applicationContext, modelRepository)
 
             var activeDetector: BubbleDetector? = null
             var activeSignature: String? = null
+            var foregroundPromoted = false
 
             try {
                 while (!isStopped) {
                     val nextComic = comicDao.getNextPendingComic() ?: break
-                    updateForegroundNotification(
-                        title = nextComic.title,
-                        processed = nextComic.processedPages.coerceAtLeast(0),
-                        total = nextComic.pageCount.coerceAtLeast(0),
-                        etaSeconds = nextComic.estimatedSecondsRemaining.coerceAtLeast(0),
-                    )
+                    if (!foregroundPromoted) {
+                        foregroundPromoted = promoteToForeground(
+                            title = nextComic.title,
+                            processed = nextComic.processedPages.coerceAtLeast(0),
+                            total = nextComic.pageCount.coerceAtLeast(0),
+                            etaSeconds = nextComic.estimatedSecondsRemaining.coerceAtLeast(0),
+                        )
+                    } else {
+                        updateProgressNotification(
+                            title = nextComic.title,
+                            processed = nextComic.processedPages.coerceAtLeast(0),
+                            total = nextComic.pageCount.coerceAtLeast(0),
+                            etaSeconds = nextComic.estimatedSecondsRemaining.coerceAtLeast(0),
+                        )
+                    }
                     val currentSignature = modelRepository.activeModelSignature()
                     if (activeDetector == null || activeSignature != currentSignature) {
                         runCatching { activeDetector?.close() }
@@ -130,6 +148,9 @@ class BubbleIndexWorker(
                 currentlyProcessingComicId.set(-1L)
                 requestedAbortComicId.set(-1L)
                 runCatching { activeDetector?.close() }
+                if (!foregroundPromoted) {
+                    cancelProgressNotification()
+                }
             }
         }
     }
@@ -145,6 +166,7 @@ class BubbleIndexWorker(
         val comicId = comic.id
         val comicFile = File(comic.localFilePath)
         if (!comicFile.exists()) {
+            runCatching { CbrPageSource.clearCacheForFile(applicationContext.cacheDir, comicFile) }
             db.withTransaction {
                 if (comicDao.getComicById(comicId) != null) {
                     comicDao.updateProgress(
@@ -157,6 +179,9 @@ class BubbleIndexWorker(
             }
             return SingleComicOutcome.COMPLETED_OR_SKIPPED
         }
+
+        // Capture cache directory while comicFile still exists (length/lastModified are part of the key).
+        val expectedCbrCacheDir = CbrPageSource.cacheDirFor(applicationContext.cacheDir, comicFile)
 
         currentlyProcessingComicId.set(comicId)
         requestedAbortComicId.compareAndSet(comicId, -1L)
@@ -198,13 +223,27 @@ class BubbleIndexWorker(
             }
 
             ComicPageSourceFactory.open(comicFile, comic.format, applicationContext.cacheDir).use { source ->
-                val totalPages = source.pageCount.coerceAtLeast(comic.pageCount)
+                val totalPages = source.pageCount
+                if (totalPages <= 0) {
+                    db.withTransaction {
+                        val currentComic = comicDao.getComicById(comicId)
+                        if (currentComic != null && currentComic.processingStatus == ProcessingStatus.PROCESSING) {
+                            comicDao.updateProgress(
+                                comicId = comicId,
+                                status = ProcessingStatus.FAILED,
+                                processedPages = 0,
+                                estimatedSecondsRemaining = 0,
+                            )
+                        }
+                    }
+                    return SingleComicOutcome.COMPLETED_OR_SKIPPED
+                }
                 val clampedStartPage = startPage.coerceIn(0, totalPages)
                 var stoppedByWorkManager = false
                 var abortedOrInactive = false
 
                 if (clampedStartPage < totalPages) {
-                    updateForegroundNotification(
+                    updateProgressNotification(
                         title = comic.title,
                         processed = clampedStartPage,
                         total = totalPages,
@@ -224,174 +263,185 @@ class BubbleIndexWorker(
                     fun shouldStopPipeline(): Boolean =
                         isStopped || requestedAbortComicId.get() == comicId || pipelineAborted.get()
 
-                    coroutineScope {
-                        // Stage 1: Decode pages on IO ahead of TFLite inference.
-                        val decoderJob = launch(Dispatchers.IO) {
-                            try {
-                                for (pageIndex in clampedStartPage until totalPages) {
-                                    if (shouldStopPipeline()) break
-                                    val bitmap = source.decodePage(pageIndex, DETECTION_MAX_DIMENSION)
-                                    if (shouldStopPipeline()) {
-                                        recycleQuietly(bitmap)
-                                        break
-                                    }
-                                    decodedChannel.send(DecodedPage(pageIndex, bitmap))
-                                }
-                            } finally {
-                                decodedChannel.close()
-                            }
-                        }
-
-                        // Stage 2: Run TFLite inference on the dedicated worker thread (preserves GPU delegate affinity).
-                        val detectorJob = launch(queueDispatcher) {
-                            try {
-                                for (decoded in decodedChannel) {
-                                    if (shouldStopPipeline()) {
-                                        recycleQuietly(decoded.bitmap)
-                                        break
-                                    }
-                                    val detections = if (decoded.bitmap != null) {
-                                        try {
-                                            detector.detect(decoded.bitmap)
-                                        } catch (ce: CancellationException) {
-                                            recycleQuietly(decoded.bitmap)
-                                            throw ce
-                                        } catch (t: Throwable) {
-                                            recycleQuietly(decoded.bitmap)
-                                            onDetectorError()
-                                            throw t
-                                        }
-                                    } else {
-                                        emptyList()
-                                    }
-                                    if (shouldStopPipeline()) {
-                                        recycleQuietly(decoded.bitmap)
-                                        break
-                                    }
-                                    detectedChannel.send(
-                                        DetectedPage(
-                                            pageIndex = decoded.pageIndex,
-                                            bitmap = decoded.bitmap,
-                                            detections = detections,
-                                        ),
-                                    )
-                                }
-                            } finally {
-                                detectedChannel.close()
-                            }
-                        }
-
-                        // Stage 3: Panel segmentation, bubble reading-order sort, and Room persistence on Default.
-                        val postProcessJob = launch(Dispatchers.Default) {
-                            var emaMsPerPage = 0.0
-                            var lastPageDoneMs = SystemClock.elapsedRealtime()
-                            var lastNotificationMs = 0L
-
-                            for (detected in detectedChannel) {
+                    try {
+                        coroutineScope {
+                            // Stage 1: Decode pages on IO ahead of TFLite inference.
+                            val decoderJob = launch(Dispatchers.IO) {
                                 try {
-                                    if (isStopped) {
-                                        stoppedByWorkManager = true
-                                        pipelineAborted.set(true)
-                                        decodedChannel.cancel()
-                                        detectedChannel.cancel()
-                                        break
-                                    }
-                                    if (requestedAbortComicId.get() == comicId) {
-                                        abortedOrInactive = true
-                                        pipelineAborted.set(true)
-                                        decodedChannel.cancel()
-                                        detectedChannel.cancel()
-                                        break
-                                    }
-
-                                    val bitmap = detected.bitmap
-                                    val panelTree = if (bitmap != null && !bitmap.isRecycled && detected.detections.size >= 2) {
-                                        runCatching {
-                                            ComicPanelDetector.detectPanelTree(bitmap, detected.detections)
-                                        }.getOrNull()
-                                    } else {
-                                        null
-                                    }
-
-                                    val nowMs = SystemClock.elapsedRealtime()
-                                    val elapsedMs = (nowMs - lastPageDoneMs).coerceAtLeast(1L)
-                                    lastPageDoneMs = nowMs
-                                    emaMsPerPage = if (emaMsPerPage == 0.0) {
-                                        elapsedMs.toDouble()
-                                    } else {
-                                        EMA_ALPHA * elapsedMs.toDouble() + (1.0 - EMA_ALPHA) * emaMsPerPage
-                                    }
-
-                                    processedCount = detected.pageIndex + 1
-                                    val remainingPages = (totalPages - processedCount).coerceAtLeast(0)
-                                    val etaSeconds = ((remainingPages * emaMsPerPage) / 1000.0)
-                                        .roundToInt()
-                                        .coerceAtLeast(if (remainingPages > 0) 1 else 0)
-
-                                    val stillActive = db.withTransaction {
-                                        val currentComic = comicDao.getComicById(comicId)
-                                        if (currentComic == null ||
-                                            currentComic.processingStatus != ProcessingStatus.PROCESSING ||
-                                            requestedAbortComicId.get() == comicId
-                                        ) {
-                                            return@withTransaction false
+                                    for (pageIndex in clampedStartPage until totalPages) {
+                                        if (shouldStopPipeline()) break
+                                        val bitmap = source.decodePage(pageIndex, DETECTION_MAX_DIMENSION)
+                                        if (shouldStopPipeline()) {
+                                            recycleQuietly(bitmap)
+                                            break
                                         }
-                                        val readingOrder = panelTree?.toReadingOrder(currentComic.readingDirection)
-                                            ?: emptyList()
-                                        val entities = BubbleSorter.sort(
-                                            detected.detections,
-                                            currentComic.readingDirection,
-                                            readingOrder,
-                                        ).map { item ->
-                                            BubbleEntity(
-                                                comicId = comicId,
-                                                pageIndex = detected.pageIndex,
-                                                orderIndex = item.orderIndex,
-                                                normLeft = item.bubble.normLeft,
-                                                normTop = item.bubble.normTop,
-                                                normRight = item.bubble.normRight,
-                                                normBottom = item.bubble.normBottom,
-                                                confidence = item.bubble.confidence,
-                                            )
-                                        }
-                                        bubbleDao.replaceBubblesForPage(comicId, detected.pageIndex, entities)
-                                        comicDao.updateProgress(
-                                            comicId = comicId,
-                                            status = ProcessingStatus.PROCESSING,
-                                            processedPages = processedCount,
-                                            estimatedSecondsRemaining = etaSeconds,
-                                        )
-                                        true
+                                        decodedChannel.send(DecodedPage(pageIndex, bitmap))
                                     }
-                                    if (!stillActive) {
-                                        abortedOrInactive = true
-                                        pipelineAborted.set(true)
-                                        decodedChannel.cancel()
-                                        detectedChannel.cancel()
-                                        break
-                                    }
-
-                                    if (nowMs - lastNotificationMs >= NOTIFICATION_UPDATE_INTERVAL_MS ||
-                                        processedCount == totalPages
-                                    ) {
-                                        lastNotificationMs = nowMs
-                                        updateForegroundNotification(
-                                            title = comic.title,
-                                            processed = processedCount,
-                                            total = totalPages,
-                                            etaSeconds = etaSeconds,
-                                        )
-                                    }
-                                    yield()
                                 } finally {
-                                    recycleQuietly(detected.bitmap)
+                                    decodedChannel.close()
                                 }
                             }
-                        }
 
-                        postProcessJob.join()
-                        detectorJob.join()
-                        decoderJob.join()
+                            // Stage 2: Run TFLite inference on the dedicated worker thread (preserves GPU delegate affinity).
+                            val detectorJob = launch(queueDispatcher) {
+                                try {
+                                    for (decoded in decodedChannel) {
+                                        if (shouldStopPipeline()) {
+                                            recycleQuietly(decoded.bitmap)
+                                            break
+                                        }
+                                        val detections = if (decoded.bitmap != null) {
+                                            try {
+                                                detector.detect(decoded.bitmap)
+                                            } catch (ce: CancellationException) {
+                                                recycleQuietly(decoded.bitmap)
+                                                throw ce
+                                            } catch (t: Throwable) {
+                                                recycleQuietly(decoded.bitmap)
+                                                onDetectorError()
+                                                throw t
+                                            }
+                                        } else {
+                                            emptyList()
+                                        }
+                                        if (shouldStopPipeline()) {
+                                            recycleQuietly(decoded.bitmap)
+                                            break
+                                        }
+                                        detectedChannel.send(
+                                            DetectedPage(
+                                                pageIndex = decoded.pageIndex,
+                                                bitmap = decoded.bitmap,
+                                                detections = detections,
+                                            ),
+                                        )
+                                    }
+                                } finally {
+                                    decodedChannel.cancel()
+                                    detectedChannel.close()
+                                }
+                            }
+
+                            // Stage 3: Panel segmentation, bubble reading-order sort, and Room persistence on Default.
+                            val postProcessJob = launch(Dispatchers.Default) {
+                                var emaMsPerPage = 0.0
+                                var lastPageDoneMs = SystemClock.elapsedRealtime()
+                                var lastNotificationMs = 0L
+
+                                try {
+                                    for (detected in detectedChannel) {
+                                        try {
+                                            if (isStopped) {
+                                                stoppedByWorkManager = true
+                                                pipelineAborted.set(true)
+                                                decodedChannel.cancel()
+                                                detectedChannel.cancel()
+                                                break
+                                            }
+                                            if (requestedAbortComicId.get() == comicId) {
+                                                abortedOrInactive = true
+                                                pipelineAborted.set(true)
+                                                decodedChannel.cancel()
+                                                detectedChannel.cancel()
+                                                break
+                                            }
+
+                                            val bitmap = detected.bitmap
+                                            val panelTree = if (bitmap != null && !bitmap.isRecycled && detected.detections.size >= 2) {
+                                                runCatching {
+                                                    ComicPanelDetector.detectPanelTree(bitmap, detected.detections)
+                                                }.getOrNull()
+                                            } else {
+                                                null
+                                            }
+
+                                            val nowMs = SystemClock.elapsedRealtime()
+                                            val elapsedMs = (nowMs - lastPageDoneMs).coerceAtLeast(1L)
+                                            lastPageDoneMs = nowMs
+                                            emaMsPerPage = if (emaMsPerPage == 0.0) {
+                                                elapsedMs.toDouble()
+                                            } else {
+                                                EMA_ALPHA * elapsedMs.toDouble() + (1.0 - EMA_ALPHA) * emaMsPerPage
+                                            }
+
+                                            val nextProcessedCount = detected.pageIndex + 1
+                                            val remainingPages = (totalPages - nextProcessedCount).coerceAtLeast(0)
+                                            val etaSeconds = ((remainingPages * emaMsPerPage) / 1000.0)
+                                                .roundToInt()
+                                                .coerceAtLeast(if (remainingPages > 0) 1 else 0)
+
+                                            val stillActive = db.withTransaction {
+                                                val currentComic = comicDao.getComicById(comicId)
+                                                if (currentComic == null ||
+                                                    currentComic.processingStatus != ProcessingStatus.PROCESSING ||
+                                                    requestedAbortComicId.get() == comicId
+                                                ) {
+                                                    return@withTransaction false
+                                                }
+                                                val readingOrder = panelTree?.toReadingOrder(currentComic.readingDirection)
+                                                    ?: emptyList()
+                                                val entities = BubbleSorter.sort(
+                                                    detected.detections,
+                                                    currentComic.readingDirection,
+                                                    readingOrder,
+                                                ).map { item ->
+                                                    BubbleEntity(
+                                                        comicId = comicId,
+                                                        pageIndex = detected.pageIndex,
+                                                        orderIndex = item.orderIndex,
+                                                        normLeft = item.bubble.normLeft,
+                                                        normTop = item.bubble.normTop,
+                                                        normRight = item.bubble.normRight,
+                                                        normBottom = item.bubble.normBottom,
+                                                        confidence = item.bubble.confidence,
+                                                    )
+                                                }
+                                                bubbleDao.replaceBubblesForPage(comicId, detected.pageIndex, entities)
+                                                comicDao.updateProgress(
+                                                    comicId = comicId,
+                                                    status = ProcessingStatus.PROCESSING,
+                                                    processedPages = nextProcessedCount,
+                                                    estimatedSecondsRemaining = etaSeconds,
+                                                )
+                                                true
+                                            }
+                                            if (!stillActive) {
+                                                abortedOrInactive = true
+                                                pipelineAborted.set(true)
+                                                decodedChannel.cancel()
+                                                detectedChannel.cancel()
+                                                break
+                                            }
+                                            processedCount = nextProcessedCount
+
+                                            if (nowMs - lastNotificationMs >= NOTIFICATION_UPDATE_INTERVAL_MS ||
+                                                processedCount == totalPages
+                                            ) {
+                                                lastNotificationMs = nowMs
+                                                updateProgressNotification(
+                                                    title = comic.title,
+                                                    processed = processedCount,
+                                                    total = totalPages,
+                                                    etaSeconds = etaSeconds,
+                                                )
+                                            }
+                                            yield()
+                                        } finally {
+                                            recycleQuietly(detected.bitmap)
+                                        }
+                                    }
+                                } finally {
+                                    detectedChannel.cancel()
+                                }
+                            }
+
+                            postProcessJob.join()
+                            detectorJob.join()
+                            decoderJob.join()
+                        }
+                    } finally {
+                        decodedChannel.cancel()
+                        detectedChannel.cancel()
                     }
                 }
 
@@ -399,6 +449,9 @@ class BubbleIndexWorker(
                     return SingleComicOutcome.STOPPED_BY_WORK_MANAGER
                 }
                 if (abortedOrInactive || requestedAbortComicId.get() == comicId) {
+                    if (!comicFile.exists() || comicDao.getComicById(comicId) == null) {
+                        clearCbrCacheQuietly(comicFile, expectedCbrCacheDir)
+                    }
                     return SingleComicOutcome.COMPLETED_OR_SKIPPED
                 }
 
@@ -422,8 +475,10 @@ class BubbleIndexWorker(
             throw ce
         } catch (t: Throwable) {
             Log.e(TAG, "Failed indexing comic $comicId", t)
+            var comicStillExists = false
             db.withTransaction {
                 val currentComic = comicDao.getComicById(comicId)
+                comicStillExists = currentComic != null
                 if (currentComic != null && currentComic.processingStatus == ProcessingStatus.PROCESSING) {
                     comicDao.updateProgress(
                         comicId = comicId,
@@ -433,12 +488,24 @@ class BubbleIndexWorker(
                     )
                 }
             }
+            if (!comicStillExists || !comicFile.exists()) {
+                clearCbrCacheQuietly(comicFile, expectedCbrCacheDir)
+            }
         } finally {
             currentlyProcessingComicId.compareAndSet(comicId, -1L)
             requestedAbortComicId.compareAndSet(comicId, -1L)
         }
 
         return SingleComicOutcome.COMPLETED_OR_SKIPPED
+    }
+
+    private fun clearCbrCacheQuietly(comicFile: File, expectedCacheDir: File) {
+        runCatching { CbrPageSource.clearCacheForFile(applicationContext.cacheDir, comicFile) }
+        runCatching {
+            if (expectedCacheDir.exists()) {
+                expectedCacheDir.deleteRecursively()
+            }
+        }
     }
 
     private fun ensureNotificationChannel() {
@@ -455,23 +522,70 @@ class BubbleIndexWorker(
         manager.createNotificationChannel(channel)
     }
 
-    private suspend fun updateForegroundNotification(
+    private suspend fun promoteToForeground(
+        title: String,
+        processed: Int,
+        total: Int,
+        etaSeconds: Int,
+    ): Boolean {
+        val notification = buildNotification(title, processed, total, etaSeconds)
+        val info = createForegroundInfo(notification)
+        return try {
+            setForeground(info)
+            true
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: IllegalStateException) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                e is ForegroundServiceStartNotAllowedException
+            ) {
+                Log.w(TAG, "Foreground service start not allowed for indexing worker", e)
+            } else {
+                Log.w(TAG, "Unable to promote indexing worker to foreground", e)
+            }
+            false
+        } catch (se: SecurityException) {
+            Log.w(TAG, "Missing permission to promote indexing worker to foreground", se)
+            false
+        }
+    }
+
+    private fun updateProgressNotification(
         title: String,
         processed: Int,
         total: Int,
         etaSeconds: Int,
     ) {
-        runCatching {
-            setForeground(createForegroundInfo(title, processed, total, etaSeconds))
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(
+                applicationContext,
+                Manifest.permission.POST_NOTIFICATIONS,
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
+        val manager = applicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            ?: return
+        val notification = buildNotification(title, processed, total, etaSeconds)
+        try {
+            manager.notify(NOTIFICATION_ID, notification)
+        } catch (se: SecurityException) {
+            Log.w(TAG, "Unable to post indexing progress notification", se)
         }
     }
 
-    private fun createForegroundInfo(
+    private fun cancelProgressNotification() {
+        val manager = applicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            ?: return
+        runCatching { manager.cancel(NOTIFICATION_ID) }
+    }
+
+    private fun buildNotification(
         title: String,
         processed: Int,
         total: Int,
         etaSeconds: Int,
-    ): ForegroundInfo {
+    ): Notification {
         val openAppIntent = Intent(applicationContext, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
@@ -489,7 +603,7 @@ class BubbleIndexWorker(
             "Preparing pages…"
         }
 
-        val notification = NotificationCompat.Builder(applicationContext, NOTIFICATION_CHANNEL_ID)
+        return NotificationCompat.Builder(applicationContext, NOTIFICATION_CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_launcher_monochrome)
             .setContentTitle("Indexing $title")
             .setContentText(contentText)
@@ -499,7 +613,9 @@ class BubbleIndexWorker(
             .setSilent(true)
             .setContentIntent(contentIntent)
             .build()
+    }
 
+    private fun createForegroundInfo(notification: Notification): ForegroundInfo {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             ForegroundInfo(
                 NOTIFICATION_ID,

@@ -10,6 +10,9 @@ class ClassicalBubbleDetector : BubbleDetector {
     override val engineName: String = "On-Device CV"
 
     override fun detect(bitmap: Bitmap): List<DetectedBubble> {
+        if (bitmap.isRecycled || bitmap.width <= 0 || bitmap.height <= 0) {
+            return emptyList()
+        }
         val maxDim = max(bitmap.width, bitmap.height)
         val scaledBitmap = if (maxDim > MAX_PROCESS_DIMENSION) {
             val scale = MAX_PROCESS_DIMENSION.toFloat() / maxDim
@@ -54,7 +57,7 @@ class ClassicalBubbleDetector : BubbleDetector {
             height: Int,
             paddingFraction: Float = LetterboxTransform.DEFAULT_PADDING_MARGIN,
         ): List<DetectedBubble> {
-            if (width <= 0 || height <= 0 || pixels.size < width * height) {
+            if (width <= 0 || height <= 0 || pixels.size.toLong() < width.toLong() * height.toLong()) {
                 return emptyList()
             }
 

@@ -98,7 +98,7 @@ object ComicPanelDetector {
         height: Int,
         bubbles: List<DetectedBubble> = emptyList(),
     ): PanelNode? {
-        if (width < 16 || height < 16 || pixels.size < width * height) {
+        if (width < 16 || height < 16 || pixels.size.toLong() < width.toLong() * height.toLong()) {
             return null
         }
 
@@ -615,10 +615,15 @@ object ComicPanelDetector {
     ): GutterStyle {
         val strip = max(2, min(width, height) / 40)
         val bucketCounts = IntArray(4096)
-        val sampledIndices = ArrayList<Int>(width * strip * 2 + height * strip * 2)
+        val maxSamples = min(
+            width.toLong() * height.toLong(),
+            2L * width.toLong() * strip.toLong() + 2L * height.toLong() * strip.toLong(),
+        ).toInt()
+        val sampledIndices = IntArray(maxSamples)
+        var sampledCount = 0
 
         fun record(idx: Int) {
-            sampledIndices.add(idx)
+            sampledIndices[sampledCount++] = idx
             val c = pixels[idx]
             val r = (c shr 16) and 0xFF
             val g = (c shr 8) and 0xFF
@@ -649,7 +654,7 @@ object ComicPanelDetector {
             }
         }
 
-        if (sampledIndices.isEmpty()) {
+        if (sampledCount == 0) {
             return GutterStyle(false, 255, 255, 255)
         }
 
@@ -670,7 +675,8 @@ object ComicPanelDetector {
         var sumG = 0L
         var sumB = 0L
         var matchCount = 0
-        for (idx in sampledIndices) {
+        for (i in 0 until sampledCount) {
+            val idx = sampledIndices[i]
             val c = pixels[idx]
             val r = (c shr 16) and 0xFF
             val g = (c shr 8) and 0xFF
@@ -684,7 +690,7 @@ object ComicPanelDetector {
             }
         }
 
-        val dominance = matchCount.toFloat() / sampledIndices.size
+        val dominance = matchCount.toFloat() / sampledCount
         if (matchCount <= 0 || dominance < 0.35f) {
             return GutterStyle(false, 255, 255, 255)
         }

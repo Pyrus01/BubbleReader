@@ -31,6 +31,7 @@ class BubbleReaderApplication : Application() {
             database.bubbleDao(),
             comicImportManager,
             cacheDir,
+            database,
         )
     }
 

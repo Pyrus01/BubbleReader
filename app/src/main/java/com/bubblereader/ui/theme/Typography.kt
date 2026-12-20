@@ -2,7 +2,6 @@ package com.bubblereader.ui.theme
 
 import androidx.annotation.FontRes
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Typography
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.text.ExperimentalTextApi
@@ -21,20 +20,27 @@ fun TextStyle.voice(
     @FontRes font: Int,
     weight: Int,
     vararg axes: FontVariation.Setting,
-): TextStyle = copy(
-    fontWeight = FontWeight(weight),
-    fontFamily = FontFamily(
-        Font(
-            resId = font,
-            weight = FontWeight(weight),
-            variationSettings = FontVariation.Settings(
-                FontVariation.weight(weight),
-                FontVariation.opticalSizing(fontSize),
-                *axes,
+    opticalSizing: Boolean = true,
+): TextStyle {
+    val variationSettings = buildList {
+        add(FontVariation.weight(weight))
+        if (opticalSizing && fontSize.isSp) {
+            add(FontVariation.opticalSizing(fontSize))
+        }
+        addAll(axes)
+    }.toTypedArray()
+
+    return copy(
+        fontWeight = FontWeight(weight),
+        fontFamily = FontFamily(
+            Font(
+                resId = font,
+                weight = FontWeight(weight),
+                variationSettings = FontVariation.Settings(*variationSettings),
             ),
         ),
-    ),
-)
+    )
+}
 
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 val BubbleReaderTypography: Typography = BaseTypography.copy(
@@ -70,14 +76,16 @@ val BubbleReaderTypography: Typography = BaseTypography.copy(
     labelSmallEmphasized = BaseTypography.labelSmallEmphasized.voice(R.font.google_sans_flex, 700),
 )
 
-@Composable
-fun monoLabelStyle(): TextStyle =
-    MaterialTheme.typography.labelMedium
-        .voice(R.font.google_sans_code, 500)
-        .copy(fontFeatureSettings = "tnum")
+private val MonoLabelStyle: TextStyle = BaseTypography.labelMedium
+    .voice(R.font.google_sans_code, 500, opticalSizing = false)
+    .copy(fontFeatureSettings = "tnum")
+
+private val MonoSmallStyle: TextStyle = BaseTypography.labelSmall
+    .voice(R.font.google_sans_code, 500, opticalSizing = false)
+    .copy(fontFeatureSettings = "tnum")
 
 @Composable
-fun monoSmallStyle(): TextStyle =
-    MaterialTheme.typography.labelSmall
-        .voice(R.font.google_sans_code, 500)
-        .copy(fontFeatureSettings = "tnum")
+fun monoLabelStyle(): TextStyle = MonoLabelStyle
+
+@Composable
+fun monoSmallStyle(): TextStyle = MonoSmallStyle

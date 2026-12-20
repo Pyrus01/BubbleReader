@@ -20,7 +20,14 @@ object BubbleCutoutExtractor {
 
     fun extract(pageBitmap: Bitmap, bubble: BubbleEntity): BubbleCutout? {
         val rawCrop = PageBitmapCache.cropBubble(pageBitmap, bubble) ?: return null
-        return extractFromCrop(rawCrop)
+        var result: BubbleCutout? = null
+        return try {
+            extractFromCrop(rawCrop).also { result = it }
+        } finally {
+            if (rawCrop !== pageBitmap && rawCrop !== result?.cutoutBitmap && !rawCrop.isRecycled) {
+                rawCrop.recycle()
+            }
+        }
     }
 
     fun extractFromCrop(cropBitmap: Bitmap): BubbleCutout {
@@ -113,9 +120,6 @@ object BubbleCutoutExtractor {
 
         val cutoutBitmap = Bitmap.createBitmap(fullW, fullH, Bitmap.Config.ARGB_8888)
         cutoutBitmap.setPixels(outPixels, 0, fullW, 0, 0, fullW, fullH)
-        if (!cropBitmap.isRecycled) {
-            cropBitmap.recycle()
-        }
         val shadowResult = buildContourShadow(maskResult.alphaMask, workW, workH)
         return BubbleCutout(
             cutoutBitmap = cutoutBitmap,

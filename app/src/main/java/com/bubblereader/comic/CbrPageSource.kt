@@ -11,6 +11,7 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.nio.charset.StandardCharsets
 import java.util.Locale
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.zip.ZipFile
 import kotlin.math.max
@@ -26,9 +27,8 @@ class CbrPageSource(
     private val dimensionsCache = ConcurrentHashMap<Int, PageDimensions>()
 
     init {
-        val baseCacheDir = cacheRootDir ?: File(
-            archiveFile.parentFile ?: File(System.getProperty("java.io.tmpdir") ?: "/tmp"),
-            CACHE_SUBDIR,
+        val baseCacheDir = cacheRootDir ?: archiveFile.parentFile ?: File(
+            System.getProperty("java.io.tmpdir") ?: "/tmp",
         )
         val comicCacheDir = cacheDirFor(baseCacheDir, archiveFile)
         pageFiles = ensureExtractedPages(archiveFile, comicCacheDir)
@@ -104,18 +104,14 @@ class CbrPageSource(
                 @Suppress("DEPRECATION")
                 BitmapRegionDecoder.newInstance(pageFile.absolutePath, false)
             }
-            if (decoder == null) {
-                null
-            } else {
-                try {
-                    val opts = BitmapFactory.Options().apply {
-                        inSampleSize = regionSample
-                        inPreferredConfig = Bitmap.Config.ARGB_8888
-                    }
-                    decoder.decodeRegion(regionRect, opts)
-                } finally {
-                    decoder.recycle()
+            try {
+                val opts = BitmapFactory.Options().apply {
+                    inSampleSize = regionSample
+                    inPreferredConfig = Bitmap.Config.ARGB_8888
                 }
+                decoder.decodeRegion(regionRect, opts)
+            } finally {
+                decoder.recycle()
             }
         }.getOrNull() ?: return super.decodePageRegion(pageIndex, srcTop, srcBottom, maxWidth)
 
@@ -139,6 +135,12 @@ class CbrPageSource(
         const val CACHE_SUBDIR = "cbr_pages"
         private const val COMPLETE_MARKER = ".complete"
         private const val BLOCK_SIZE = 65536L
+        private val extractionLocks = ConcurrentHashMap<String, Any>()
+
+        private fun lockFor(dir: File): Any {
+            val canonicalKey = runCatching { dir.canonicalPath }.getOrElse { dir.absolutePath }
+            return extractionLocks.computeIfAbsent(canonicalKey) { Any() }
+        }
 
         fun cacheDirFor(cacheRootDir: File, archiveFile: File): File {
             val safeName = archiveFile.nameWithoutExtension
@@ -151,57 +153,78 @@ class CbrPageSource(
 
         fun clearCacheForFile(cacheRootDir: File, archiveFile: File) {
             val dir = cacheDirFor(cacheRootDir, archiveFile)
-            if (dir.exists()) {
-                dir.deleteRecursively()
+            synchronized(lockFor(dir)) {
+                if (dir.exists()) {
+                    dir.deleteRecursively()
+                }
             }
         }
 
         internal fun ensureExtractedPages(archiveFile: File, targetDir: File): List<File> {
-            val marker = File(targetDir, COMPLETE_MARKER)
-            if (marker.exists() && targetDir.isDirectory) {
-                val existing = listExtractedPageFiles(targetDir)
-                if (existing.isNotEmpty()) {
-                    return existing
-                }
-            }
-
-            if (targetDir.exists()) {
-                targetDir.deleteRecursively()
-            }
-            targetDir.mkdirs()
-
-            val extracted = try {
-                extractWithLibArchive(archiveFile, targetDir)
-            } catch (libArchiveError: Throwable) {
-                targetDir.listFiles()?.forEach { it.deleteRecursively() }
-                try {
-                    extractWithFallback(archiveFile, targetDir)
-                } catch (fallbackError: Throwable) {
-                    targetDir.deleteRecursively()
-                    val message = libArchiveError.message ?: fallbackError.message
-                    throw IOException("Unable to open CBR archive ($message)", fallbackError)
-                }
-            }
-
-            if (extracted.isEmpty()) {
-                targetDir.deleteRecursively()
-                return emptyList()
-            }
-
-            val ordered = extracted
-                .sortedWith(compareBy(NaturalSortComparator) { it.first })
-                .mapIndexed { index, (entryName, tempFile) ->
-                    val ext = entryName.substringAfterLast('.', "img").lowercase(Locale.US)
-                    val finalFile = File(targetDir, String.format(Locale.US, "page_%05d.%s", index, ext))
-                    if (!tempFile.renameTo(finalFile)) {
-                        tempFile.copyTo(finalFile, overwrite = true)
-                        tempFile.delete()
+            return synchronized(lockFor(targetDir)) {
+                val marker = File(targetDir, COMPLETE_MARKER)
+                if (marker.exists() && targetDir.isDirectory) {
+                    val existing = listExtractedPageFiles(targetDir)
+                    if (existing.isNotEmpty()) {
+                        return@synchronized existing
                     }
-                    finalFile
                 }
 
-            marker.createNewFile()
-            return ordered
+                val parentDir = targetDir.parentFile ?: File(System.getProperty("java.io.tmpdir") ?: "/tmp")
+                parentDir.mkdirs()
+                val stagingDir = File(parentDir, "${targetDir.name}.tmp_${UUID.randomUUID()}")
+                if (!stagingDir.mkdirs() && !stagingDir.isDirectory) {
+                    throw IOException("Unable to create CBR staging directory: ${stagingDir.absolutePath}")
+                }
+
+                try {
+                    val extracted = try {
+                        extractWithLibArchive(archiveFile, stagingDir)
+                    } catch (libArchiveError: Throwable) {
+                        stagingDir.listFiles()?.forEach { it.deleteRecursively() }
+                        try {
+                            extractWithFallback(archiveFile, stagingDir)
+                        } catch (fallbackError: Throwable) {
+                            val message = libArchiveError.message ?: fallbackError.message
+                            throw IOException("Unable to open CBR archive ($message)", fallbackError)
+                        }
+                    }
+
+                    if (extracted.isEmpty()) {
+                        stagingDir.deleteRecursively()
+                        return@synchronized emptyList()
+                    }
+
+                    extracted
+                        .sortedWith(compareBy(NaturalSortComparator) { it.first })
+                        .forEachIndexed { index, (entryName, tempFile) ->
+                            val ext = entryName.substringAfterLast('.', "img").lowercase(Locale.US)
+                            val finalFile = File(stagingDir, String.format(Locale.US, "page_%05d.%s", index, ext))
+                            if (!tempFile.renameTo(finalFile)) {
+                                tempFile.copyTo(finalFile, overwrite = true)
+                                tempFile.delete()
+                            }
+                        }
+
+                    val stagingMarker = File(stagingDir, COMPLETE_MARKER)
+                    stagingMarker.createNewFile()
+
+                    if (targetDir.exists()) {
+                        targetDir.deleteRecursively()
+                    }
+                    if (!stagingDir.renameTo(targetDir)) {
+                        stagingMarker.delete()
+                        stagingDir.copyRecursively(targetDir, overwrite = true)
+                        File(targetDir, COMPLETE_MARKER).createNewFile()
+                        stagingDir.deleteRecursively()
+                    }
+
+                    listExtractedPageFiles(targetDir)
+                } catch (t: Throwable) {
+                    stagingDir.deleteRecursively()
+                    throw t
+                }
+            }
         }
 
         private fun listExtractedPageFiles(dir: File): List<File> {

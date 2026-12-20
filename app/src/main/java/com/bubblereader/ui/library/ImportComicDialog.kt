@@ -9,7 +9,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material3.AlertDialog
@@ -31,7 +33,7 @@ import androidx.compose.material3.ToggleButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -60,9 +62,9 @@ fun ImportComicDialog(
     val isBatch = pendingItems.size > 1
     val isImporting = importProgress != null
 
-    var title by remember(firstItem.uri) { mutableStateOf(firstItem.suggestedTitle) }
-    var direction by remember(firstItem.uri) { mutableStateOf(ReadingDirection.LTR) }
-    var readingMode by remember(firstItem.uri) { mutableStateOf(ReadingMode.PAGED) }
+    var title by rememberSaveable(firstItem.uri.toString()) { mutableStateOf(firstItem.suggestedTitle) }
+    var direction by rememberSaveable { mutableStateOf(ReadingDirection.LTR) }
+    var readingMode by rememberSaveable { mutableStateOf(ReadingMode.PAGED) }
 
     AlertDialog(
         onDismissRequest = {
@@ -95,6 +97,9 @@ fun ImportComicDialog(
             ) {
                 Text(
                     text = if (isBatch) "Import ${pendingItems.size} comics" else "Import comic",
+                    modifier = Modifier.weight(1f, fill = false),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                     style = MaterialTheme.typography.headlineSmall
                 )
                 Surface(
@@ -105,6 +110,7 @@ fun ImportComicDialog(
                     Text(
                         text = if (isBatch) "QUEUE" else firstItem.format,
                         modifier = Modifier.padding(horizontal = Spacing.s, vertical = Spacing.xs),
+                        maxLines = 1,
                         style = monoSmallStyle()
                     )
                 }
@@ -112,7 +118,9 @@ fun ImportComicDialog(
         },
         text = {
             Column(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(Spacing.l)
             ) {
                 if (!isBatch) {
@@ -145,7 +153,11 @@ fun ImportComicDialog(
                             enabled = !isImporting,
                             shapes = ButtonGroupDefaults.connectedLeadingButtonShapes()
                         ) {
-                            Text("Western LTR")
+                            Text(
+                                text = "Western LTR",
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
                         ToggleButton(
                             checked = direction == ReadingDirection.RTL,
@@ -156,7 +168,11 @@ fun ImportComicDialog(
                             enabled = !isImporting,
                             shapes = ButtonGroupDefaults.connectedTrailingButtonShapes()
                         ) {
-                            Text("Manga RTL")
+                            Text(
+                                text = "Manga RTL",
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
                     }
                     Text(
@@ -191,7 +207,11 @@ fun ImportComicDialog(
                             enabled = !isImporting,
                             shapes = ButtonGroupDefaults.connectedLeadingButtonShapes()
                         ) {
-                            Text("Paged")
+                            Text(
+                                text = "Paged",
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
                         ToggleButton(
                             checked = readingMode == ReadingMode.WEBTOON,
@@ -202,7 +222,11 @@ fun ImportComicDialog(
                             enabled = !isImporting,
                             shapes = ButtonGroupDefaults.connectedTrailingButtonShapes()
                         ) {
-                            Text("Webtoon")
+                            Text(
+                                text = "Webtoon",
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
                     }
                     Text(

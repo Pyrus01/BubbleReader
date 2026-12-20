@@ -18,7 +18,7 @@ object YoloOutputParser {
         paddingFraction: Float = LetterboxTransform.DEFAULT_PADDING_MARGIN,
         channelsFirstOverride: Boolean? = null,
     ): List<DetectedBubble> {
-        if (dim1 <= 0 || dim2 <= 0 || flatOutput.size < dim1 * dim2) {
+        if (dim1 <= 0 || dim2 <= 0 || flatOutput.size.toLong() < dim1.toLong() * dim2.toLong()) {
             return emptyList()
         }
 
@@ -42,35 +42,57 @@ object YoloOutputParser {
             }
         }
 
-        val sampleStep = max(1, numProposals / 256)
-        var maxCoord = 0f
-        var p = 0
-        while (p < numProposals) {
-            for (c in 0 until 4) {
-                val v = abs(read(c, p))
-                if (v > maxCoord) {
-                    maxCoord = v
-                }
-            }
-            p += sampleStep
-        }
-        val coordScale = if (maxCoord <= 2.0f) spec.targetSize.toFloat() else 1.0f
-
-        val candidates = ArrayList<DetectedBubble>()
+        val passingIndices = ArrayList<Int>()
+        val passingConfs = ArrayList<Float>()
         for (i in 0 until numProposals) {
-            var bestConf = 0f
+            var bestConf = Float.NEGATIVE_INFINITY
             for (c in 4 until numChannels) {
                 val score = read(c, i)
-                if (score > bestConf) {
+                if (score.isFinite() && score > bestConf) {
                     bestConf = score
                 }
             }
-            if (bestConf < confThreshold) continue
+            if (bestConf.isFinite() && bestConf >= confThreshold) {
+                passingIndices.add(i)
+                passingConfs.add(bestConf)
+            }
+        }
+        if (passingIndices.isEmpty()) {
+            return emptyList()
+        }
 
-            val cx = read(0, i) * coordScale
-            val cy = read(1, i) * coordScale
-            val bw = read(2, i) * coordScale
-            val bh = read(3, i) * coordScale
+        var maxCoord = 0f
+        for (idx in passingIndices.indices) {
+            val proposal = passingIndices[idx]
+            for (c in 0 until 4) {
+                val raw = read(c, proposal)
+                if (raw.isFinite()) {
+                    val v = abs(raw)
+                    if (v > maxCoord) {
+                        maxCoord = v
+                    }
+                }
+            }
+        }
+        val coordScale = if (maxCoord <= 2.0f) spec.targetSize.toFloat() else 1.0f
+
+        val candidates = ArrayList<DetectedBubble>(passingIndices.size)
+        for (idx in passingIndices.indices) {
+            val i = passingIndices[idx]
+            val bestConf = passingConfs[idx]
+
+            val rawCx = read(0, i)
+            val rawCy = read(1, i)
+            val rawBw = read(2, i)
+            val rawBh = read(3, i)
+            if (!rawCx.isFinite() || !rawCy.isFinite() || !rawBw.isFinite() || !rawBh.isFinite()) {
+                continue
+            }
+
+            val cx = rawCx * coordScale
+            val cy = rawCy * coordScale
+            val bw = rawBw * coordScale
+            val bh = rawBh * coordScale
             if (bw <= 1f || bh <= 1f) continue
 
             val leftPx = cx - bw / 2f

@@ -3,18 +3,19 @@ package com.bubblereader.ui.library
 import com.bubblereader.comic.NaturalSortComparator
 import com.bubblereader.data.db.ComicEntity
 import com.bubblereader.data.model.ProcessingStatus
+import java.text.Normalizer
 import java.util.Locale
 
 object ComicRunGrouper {
     private val TRAILING_TAG_REGEX = Regex("""\s*(?:\([^)]*\)|\[[^\]]*\])\s*$""")
     private val TRAILING_OF_TOTAL_REGEX = Regex("""(?i)\s+of\s+\d+\s*$""")
     private val EXPLICIT_MARKER_REGEX = Regex(
-        """(?i)^(.+?)[\s\-–—:,._]+(#|no\.?\s*|issue\s+|iss\.?\s*|ch(?:ap(?:ter)?)?\.?\s*|ep(?:isode)?\.?\s*|vol(?:ume)?\.?\s*|v(?=\d))(0*\d+(?:\.\d+)?)(?:\s*(?:of\s*\d+|[\-–—:]\s*.+))?$"""
+        """(?i)^(.+?)[\s\-–—:,._]+(#\s*|no\.?\s*|issue\.?\s*|iss\.?\s*|ch(?:ap(?:ter)?)?\.?\s*|ep(?:isode)?\.?\s*|vol(?:ume)?\.?\s*|v(?=\d))(0*\d+(?:\.\d+)?)(?:\s*(?:of\s*\d+|[\-–—:]\s*.+))?$"""
     )
     private val BARE_NUMBER_REGEX = Regex("""^(.+?)[\s\-–—:,]+(0*\d+(?:\.\d+)?)$""")
     private val TRAILING_SEPARATORS_REGEX = Regex("""[\s\-–—:,._]+$""")
     private val MULTI_WHITESPACE_REGEX = Regex("""\s+""")
-    private val KEY_NORMALIZE_REGEX = Regex("""[^a-z0-9]+""")
+    private val KEY_NORMALIZE_REGEX = Regex("""[^\p{L}\p{N}]+""")
 
     fun parseTitle(title: String): ParsedComicRun? {
         val normalizedInput = MULTI_WHITESPACE_REGEX.replace(title.replace('_', ' '), " ").trim()
@@ -35,18 +36,16 @@ object ComicRunGrouper {
             val rawMarker = match.groupValues[2].trim()
             val numToken = match.groupValues[3]
             val numValue = numToken.toDoubleOrNull()
-            if (rawSeries.isNotBlank() && numValue != null) {
-                val runKey = normalizeRunKey(rawSeries)
-                if (runKey.isNotBlank()) {
-                    return ParsedComicRun(
-                        seriesTitle = rawSeries,
-                        runKey = runKey,
-                        issueNumber = numValue,
-                        rawIssueToken = numToken,
-                        issueLabel = formatIssueLabel(rawMarker, numToken)
-                    )
-                }
-            }
+            if (rawSeries.isBlank() || numValue == null) return null
+            val runKey = normalizeRunKey(rawSeries)
+            if (runKey.isBlank()) return null
+            return ParsedComicRun(
+                seriesTitle = rawSeries,
+                runKey = runKey,
+                issueNumber = numValue,
+                rawIssueToken = numToken,
+                issueLabel = formatIssueLabel(rawMarker, numToken)
+            )
         }
 
         BARE_NUMBER_REGEX.matchEntire(cleaned)?.let { match ->
@@ -134,8 +133,10 @@ object ComicRunGrouper {
     }
 
     private fun normalizeRunKey(seriesTitle: String): String {
+        val normalized = Normalizer.normalize(seriesTitle, Normalizer.Form.NFKC)
+            .lowercase(Locale.ROOT)
         return KEY_NORMALIZE_REGEX
-            .replace(seriesTitle.lowercase(Locale.ROOT), " ")
+            .replace(normalized, " ")
             .trim()
     }
 

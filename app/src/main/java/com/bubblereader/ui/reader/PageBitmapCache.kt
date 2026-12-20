@@ -10,11 +10,11 @@ import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -23,8 +23,12 @@ class PageBitmapCache(
     format: String,
     cacheDir: File? = null,
 ) : AutoCloseable {
-    private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val scopeJob = SupervisorJob()
+    private val scope: CoroutineScope = CoroutineScope(scopeJob + Dispatchers.IO)
     private val pageSource: ComicPageSource = ComicPageSourceFactory.open(File(filePath), format, cacheDir)
+
+    @Volatile
+    private var closed: Boolean = false
 
     private val maxCacheKb: Int = ((Runtime.getRuntime().maxMemory() / 1024L) / 8L)
         .toInt()
@@ -46,14 +50,16 @@ class PageBitmapCache(
     private val inFlightSlices = ConcurrentHashMap<Long, CompletableDeferred<Bitmap?>>()
     private val pageDimensionsCache = ConcurrentHashMap<Int, PageDimensions>()
     private val edgeColorsCache = ConcurrentHashMap<Int, PageEdgeColors>()
+    private val fullEdgeColorPages = ConcurrentHashMap.newKeySet<Int>()
 
     private val cutoutCache = object : LruCache<Long, BubbleCutout>(MAX_CACHED_CUTOUTS) {}
     private val inFlightCutouts = ConcurrentHashMap<Long, CompletableDeferred<BubbleCutout?>>()
 
     val pageCount: Int
-        get() = pageSource.pageCount
+        get() = if (closed) 0 else pageSource.pageCount
 
     fun getCachedPage(pageIndex: Int): Bitmap? {
+        if (closed) return null
         val cached = lruCache.get(pageIndex)
         return if (cached != null && !cached.isRecycled) cached else null
     }
@@ -67,23 +73,37 @@ class PageBitmapCache(
     }
 
     suspend fun getOrLoadPageDimensions(pageIndex: Int): PageDimensions? {
-        if (pageIndex < 0 || pageIndex >= pageCount) return null
+        if (closed || pageIndex < 0 || pageIndex >= pageCount) return null
         pageDimensionsCache[pageIndex]?.let { return it }
         val loaded = withContext(Dispatchers.IO) {
-            runCatching { pageSource.getPageDimensions(pageIndex) }.getOrNull()
+            if (closed) return@withContext null
+            try {
+                pageSource.getPageDimensions(pageIndex)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                null
+            }
         }
-        if (loaded != null) {
+        if (loaded != null && !closed) {
             pageDimensionsCache[pageIndex] = loaded
         }
         return loaded
     }
 
     suspend fun loadAllPageDimensions(): Map<Int, PageDimensions> = withContext(Dispatchers.IO) {
+        if (closed) return@withContext emptyMap()
         val total = pageCount
         val result = LinkedHashMap<Int, PageDimensions>(total)
         for (i in 0 until total) {
-            val dims = pageDimensionsCache[i]
-                ?: runCatching { pageSource.getPageDimensions(i) }.getOrNull()
+            if (closed) break
+            val dims = pageDimensionsCache[i] ?: try {
+                pageSource.getPageDimensions(i)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                null
+            }
             if (dims != null) {
                 pageDimensionsCache[i] = dims
                 result[i] = dims
@@ -93,6 +113,7 @@ class PageBitmapCache(
     }
 
     fun getCachedSlice(slice: WebtoonSlice): Bitmap? {
+        if (closed) return null
         if (slice.isFullPage) {
             return getCachedPage(slice.pageIndex)
         }
@@ -104,6 +125,7 @@ class PageBitmapCache(
         slice: WebtoonSlice,
         maxWidthPx: Int = WEBTOON_MAX_WIDTH,
     ): Bitmap? {
+        if (closed) return null
         if (slice.isFullPage) {
             return getOrLoadPage(slice.pageIndex)
         }
@@ -116,26 +138,43 @@ class PageBitmapCache(
             return existing.await()
         }
 
-        return try {
-            val loaded = withContext(Dispatchers.IO) {
-                pageSource.decodePageRegion(slice.pageIndex, slice.srcTop, slice.srcBottom, maxWidthPx)
-            }
-            if (loaded != null) {
-                sliceCache.put(slice.key, loaded)
-                if (slice.sliceIndex == 0) {
-                    edgeColorsCache.computeIfAbsent(slice.pageIndex) {
-                        PageEdgeColorExtractor.extract(loaded)
+        val job = scope.launch(Dispatchers.IO) {
+            try {
+                if (closed) {
+                    deferred.complete(null)
+                    return@launch
+                }
+                val loaded = pageSource.decodePageRegion(slice.pageIndex, slice.srcTop, slice.srcBottom, maxWidthPx)
+                if (loaded != null && !closed) {
+                    sliceCache.put(slice.key, loaded)
+                    if (slice.normTop <= 0.01f && slice.normBottom >= 0.99f) {
+                        if (fullEdgeColorPages.add(slice.pageIndex)) {
+                            edgeColorsCache[slice.pageIndex] = PageEdgeColorExtractor.extract(loaded)
+                        }
+                    } else if (slice.sliceIndex == 0 && slice.normTop <= 0.01f) {
+                        edgeColorsCache.computeIfAbsent(slice.pageIndex) {
+                            val topColor = PageEdgeColorExtractor.extract(loaded).topColorArgb
+                            PageEdgeColors(topColorArgb = topColor, bottomColorArgb = topColor)
+                        }
                     }
                 }
+                deferred.complete(if (closed) null else loaded)
+            } catch (ce: CancellationException) {
+                deferred.complete(null)
+                throw ce
+            } catch (_: Throwable) {
+                deferred.complete(null)
+            } finally {
+                inFlightSlices.remove(slice.key, deferred)
             }
-            deferred.complete(loaded)
-            loaded
-        } catch (_: Throwable) {
-            deferred.complete(null)
-            null
-        } finally {
+        }
+        job.invokeOnCompletion {
+            if (!deferred.isCompleted) {
+                deferred.complete(null)
+            }
             inFlightSlices.remove(slice.key, deferred)
         }
+        return deferred.await()
     }
 
     fun prefetchWebtoonWindow(
@@ -143,6 +182,8 @@ class PageBitmapCache(
         slicesByPage: Map<Int, List<WebtoonSlice>>,
         maxWidthPx: Int = WEBTOON_MAX_WIDTH,
     ) {
+        if (closed) return
+        val total = pageCount
         val pagesToWarm = listOf(
             aroundPageIndex - 1,
             aroundPageIndex,
@@ -150,7 +191,7 @@ class PageBitmapCache(
             aroundPageIndex + 2,
         )
         for (pageIdx in pagesToWarm) {
-            if (pageIdx !in 0 until pageCount) continue
+            if (closed || pageIdx !in 0 until total) continue
             val slices = slicesByPage[pageIdx]
             if (slices.isNullOrEmpty() || (slices.size == 1 && slices[0].isFullPage)) {
                 if (getCachedPage(pageIdx) == null && !inFlight.containsKey(pageIdx)) {
@@ -173,6 +214,7 @@ class PageBitmapCache(
     }
 
     fun getCachedBubbleCutout(bubbleId: Long): BubbleCutout? {
+        if (closed) return null
         val cached = cutoutCache.get(bubbleId) ?: return null
         if (cached.cutoutBitmap.isRecycled) return null
         if (cached.shadowBitmap != null && cached.shadowBitmap.isRecycled) return null
@@ -183,6 +225,7 @@ class PageBitmapCache(
         pageBitmap: Bitmap,
         bubble: BubbleEntity,
     ): BubbleCutout? {
+        if (closed || pageBitmap.isRecycled) return null
         getCachedBubbleCutout(bubble.id)?.let { return it }
         inFlightCutouts[bubble.id]?.let { return it.await() }
 
@@ -192,25 +235,38 @@ class PageBitmapCache(
             return existing.await()
         }
 
-        return try {
-            val extracted = withContext(Dispatchers.Default) {
-                BubbleCutoutExtractor.extract(pageBitmap, bubble)
+        val job = scope.launch(Dispatchers.Default) {
+            try {
+                if (closed || pageBitmap.isRecycled) {
+                    deferred.complete(null)
+                    return@launch
+                }
+                val extracted = BubbleCutoutExtractor.extract(pageBitmap, bubble)
+                if (extracted != null && !closed) {
+                    cutoutCache.put(bubble.id, extracted)
+                }
+                deferred.complete(if (closed) null else extracted)
+            } catch (ce: CancellationException) {
+                deferred.complete(null)
+                throw ce
+            } catch (_: Throwable) {
+                deferred.complete(null)
+            } finally {
+                inFlightCutouts.remove(bubble.id, deferred)
             }
-            if (extracted != null) {
-                cutoutCache.put(bubble.id, extracted)
+        }
+        job.invokeOnCompletion {
+            if (!deferred.isCompleted) {
+                deferred.complete(null)
             }
-            deferred.complete(extracted)
-            extracted
-        } catch (_: Throwable) {
-            deferred.complete(null)
-            null
-        } finally {
             inFlightCutouts.remove(bubble.id, deferred)
         }
+        return deferred.await()
     }
 
     fun prewarmBubbleCutout(pageBitmap: Bitmap, bubble: BubbleEntity) {
-        if (pageBitmap.isRecycled ||
+        if (closed ||
+            pageBitmap.isRecycled ||
             getCachedBubbleCutout(bubble.id) != null ||
             inFlightCutouts.containsKey(bubble.id)
         ) {
@@ -222,16 +278,21 @@ class PageBitmapCache(
     }
 
     suspend fun getOrExtractEdgeColors(pageIndex: Int, bitmap: Bitmap): PageEdgeColors {
-        edgeColorsCache[pageIndex]?.let { return it }
+        if (fullEdgeColorPages.contains(pageIndex)) {
+            edgeColorsCache[pageIndex]?.let { return it }
+        }
         val extracted = withContext(Dispatchers.Default) {
             PageEdgeColorExtractor.extract(bitmap)
         }
-        edgeColorsCache[pageIndex] = extracted
+        if (!closed) {
+            edgeColorsCache[pageIndex] = extracted
+            fullEdgeColorPages.add(pageIndex)
+        }
         return extracted
     }
 
     suspend fun getOrLoadPage(pageIndex: Int): Bitmap? {
-        if (pageIndex < 0 || pageIndex >= pageCount) return null
+        if (closed || pageIndex < 0 || pageIndex >= pageCount) return null
         val cached = lruCache.get(pageIndex)
         if (cached != null && !cached.isRecycled) {
             return cached
@@ -244,27 +305,41 @@ class PageBitmapCache(
             return existing.await()
         }
 
-        return try {
-            val loaded = withContext(Dispatchers.IO) {
-                pageSource.decodePage(pageIndex, READER_MAX_DIMENSION)
-            }
-            if (loaded != null) {
-                lruCache.put(pageIndex, loaded)
-                edgeColorsCache.computeIfAbsent(pageIndex) {
-                    PageEdgeColorExtractor.extract(loaded)
+        val job = scope.launch(Dispatchers.IO) {
+            try {
+                if (closed) {
+                    deferred.complete(null)
+                    return@launch
                 }
+                val loaded = pageSource.decodePage(pageIndex, READER_MAX_DIMENSION)
+                if (loaded != null && !closed) {
+                    lruCache.put(pageIndex, loaded)
+                    if (fullEdgeColorPages.add(pageIndex)) {
+                        edgeColorsCache[pageIndex] = PageEdgeColorExtractor.extract(loaded)
+                    }
+                }
+                deferred.complete(if (closed) null else loaded)
+            } catch (ce: CancellationException) {
+                deferred.complete(null)
+                throw ce
+            } catch (_: Throwable) {
+                deferred.complete(null)
+            } finally {
+                inFlight.remove(pageIndex, deferred)
             }
-            deferred.complete(loaded)
-            loaded
-        } catch (_: Throwable) {
-            deferred.complete(null)
-            null
-        } finally {
+        }
+        job.invokeOnCompletion {
+            if (!deferred.isCompleted) {
+                deferred.complete(null)
+            }
             inFlight.remove(pageIndex, deferred)
         }
+        return deferred.await()
     }
 
     fun prefetchAdjacent(currentPage: Int) {
+        if (closed) return
+        val total = pageCount
         val prev = currentPage - 1
         val next = currentPage + 1
         if (prev >= 0 && lruCache.get(prev) == null && !inFlight.containsKey(prev)) {
@@ -272,7 +347,7 @@ class PageBitmapCache(
                 getOrLoadPage(prev)
             }
         }
-        if (next < pageCount && lruCache.get(next) == null && !inFlight.containsKey(next)) {
+        if (next < total && lruCache.get(next) == null && !inFlight.containsKey(next)) {
             scope.launch {
                 getOrLoadPage(next)
             }
@@ -280,16 +355,25 @@ class PageBitmapCache(
     }
 
     override fun close() {
-        scope.cancel()
+        if (closed) return
+        closed = true
+        scopeJob.cancel()
+        inFlight.values.forEach { it.complete(null) }
         inFlight.clear()
+        inFlightSlices.values.forEach { it.complete(null) }
         inFlightSlices.clear()
+        inFlightCutouts.values.forEach { it.complete(null) }
         inFlightCutouts.clear()
         lruCache.evictAll()
         sliceCache.evictAll()
         pageDimensionsCache.clear()
         edgeColorsCache.clear()
+        fullEdgeColorPages.clear()
         cutoutCache.evictAll()
-        runCatching { pageSource.close() }
+        CoroutineScope(Dispatchers.IO).launch {
+            runCatching { scopeJob.join() }
+            runCatching { pageSource.close() }
+        }
     }
 
     companion object {

@@ -22,14 +22,21 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.MenuBook
@@ -58,7 +65,6 @@ import androidx.compose.material3.ToggleButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
@@ -80,16 +86,19 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.bubblereader.LocalVolumeKeyController
 import com.bubblereader.VolumeKeyListener
+import com.bubblereader.data.model.ReadingDirection
 import com.bubblereader.data.model.ReadingMode
 import com.bubblereader.ui.theme.Spacing
 import com.bubblereader.ui.theme.monoLabelStyle
@@ -131,10 +140,12 @@ fun ReaderScreen(
     val bubbleZoomEnabled by viewModel.bubbleZoomEnabled.collectAsStateWithLifecycle()
     val preferredMagnification by viewModel.preferredMagnification.collectAsStateWithLifecycle()
     val hudVisible by viewModel.hudVisible.collectAsStateWithLifecycle()
-    val currentPageBitmap by viewModel.currentPageBitmap.collectAsStateWithLifecycle()
+    val loadedPageBitmap by viewModel.loadedPageBitmap.collectAsStateWithLifecycle()
     val pageEdgeColors by viewModel.pageEdgeColors.collectAsStateWithLifecycle()
     val isPageLoading by viewModel.isPageLoading.collectAsStateWithLifecycle()
+    val loadError by viewModel.loadError.collectAsStateWithLifecycle()
 
+    val readingDirection = comic?.readingDirection ?: ReadingDirection.LTR
     val pageBubbles = bubblesByPage[currentPage] ?: emptyList()
     val activeBubble = if (bubbleZoomEnabled && activeBubbleIndex in pageBubbles.indices) {
         pageBubbles[activeBubbleIndex]
@@ -169,10 +180,14 @@ fun ReaderScreen(
     val view = LocalView.current
     val isSystemDark = isSystemInDarkTheme()
     val lightStatusBars = targetTopColor.luminance() > 0.5f
-    val lightNavigationBars = targetBottomColor.luminance() > 0.5f
+    val lightNavigationBars = if (readingMode == ReadingMode.WEBTOON) {
+        targetTopColor.luminance() > 0.5f
+    } else {
+        targetBottomColor.luminance() > 0.5f
+    }
 
-    SideEffect {
-        val window = view.context.findActivity()?.window ?: return@SideEffect
+    LaunchedEffect(view, lightStatusBars, lightNavigationBars) {
+        val window = view.context.findActivity()?.window ?: return@LaunchedEffect
         val controller = WindowCompat.getInsetsController(window, view)
         controller.isAppearanceLightStatusBars = lightStatusBars
         controller.isAppearanceLightNavigationBars = lightNavigationBars
@@ -187,13 +202,18 @@ fun ReaderScreen(
         }
     }
 
-    BackHandler(enabled = readingMode == ReadingMode.WEBTOON && activeBubble != null) {
+    BackHandler(enabled = activeBubble != null) {
         viewModel.dismissActiveBubble()
     }
 
+    val latestReadingMode by rememberUpdatedState(readingMode)
+    val latestActiveBubbleForKeys by rememberUpdatedState(activeBubble)
+    val latestReadingDirectionForKeys by rememberUpdatedState(readingDirection)
+    val latestHudVisible by rememberUpdatedState(hudVisible)
+
     fun handleStepForward() {
-        if (readingMode == ReadingMode.WEBTOON) {
-            if (activeBubble != null) {
+        if (latestReadingMode == ReadingMode.WEBTOON) {
+            if (latestActiveBubbleForKeys != null) {
                 viewModel.stepBubbleInWebtoon(true)
             } else {
                 webtoonBeatCommands.tryEmit(WebtoonBeatCommand.SCROLL_DOWN)
@@ -204,8 +224,8 @@ fun ReaderScreen(
     }
 
     fun handleStepBackward() {
-        if (readingMode == ReadingMode.WEBTOON) {
-            if (activeBubble != null) {
+        if (latestReadingMode == ReadingMode.WEBTOON) {
+            if (latestActiveBubbleForKeys != null) {
                 viewModel.stepBubbleInWebtoon(false)
             } else {
                 webtoonBeatCommands.tryEmit(WebtoonBeatCommand.SCROLL_UP)
@@ -216,7 +236,7 @@ fun ReaderScreen(
     }
 
     val volumeKeyController = LocalVolumeKeyController.current
-    DisposableEffect(volumeKeyController, viewModel, readingMode, activeBubble) {
+    DisposableEffect(volumeKeyController, viewModel) {
         val listener = object : VolumeKeyListener {
             override fun onVolumeUp(): Boolean {
                 handleStepBackward()
@@ -239,22 +259,59 @@ fun ReaderScreen(
         runCatching { focusRequester.requestFocus() }
     }
 
-    Box(
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
             .focusRequester(focusRequester)
             .focusable()
             .onPreviewKeyEvent { event ->
+                if (event.key == Key.VolumeDown || event.key == Key.VolumeUp) {
+                    if (event.type == KeyEventType.KeyDown) {
+                        if (event.key == Key.VolumeDown) {
+                            handleStepForward()
+                        } else {
+                            handleStepBackward()
+                        }
+                    }
+                    return@onPreviewKeyEvent true
+                }
                 if (event.type == KeyEventType.KeyDown) {
+                    val isRtl = latestReadingDirectionForKeys == ReadingDirection.RTL
                     when (event.key) {
-                        Key.VolumeDown -> {
+                        Key.DirectionRight -> {
+                            if (isRtl) handleStepBackward() else handleStepForward()
+                            true
+                        }
+
+                        Key.DirectionLeft -> {
+                            if (isRtl) handleStepForward() else handleStepBackward()
+                            true
+                        }
+
+                        Key.DirectionDown, Key.PageDown, Key.Spacebar -> {
                             handleStepForward()
                             true
                         }
 
-                        Key.VolumeUp -> {
+                        Key.DirectionUp, Key.PageUp -> {
                             handleStepBackward()
                             true
+                        }
+
+                        Key.Escape -> {
+                            when {
+                                latestActiveBubbleForKeys != null -> {
+                                    viewModel.dismissActiveBubble()
+                                    true
+                                }
+
+                                latestHudVisible -> {
+                                    viewModel.hideHud()
+                                    true
+                                }
+
+                                else -> false
+                            }
                         }
 
                         else -> false
@@ -264,7 +321,48 @@ fun ReaderScreen(
                 }
             },
     ) {
-        if (readingMode == ReadingMode.WEBTOON) {
+        val rootMaxHeight = maxHeight
+
+        if (loadError != null) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(fallbackBgColor)
+                    .padding(Spacing.xl),
+                contentAlignment = Alignment.Center,
+            ) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(Spacing.m),
+                    modifier = Modifier.widthIn(max = 420.dp),
+                ) {
+                    Text(
+                        text = "Couldn't open comic",
+                        style = MaterialTheme.typography.titleMediumEmphasized,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        textAlign = TextAlign.Center,
+                    )
+                    Text(
+                        text = loadError ?: "Unable to open comic file.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center,
+                    )
+                    FilledTonalButton(
+                        onClick = onNavigateBack,
+                        shapes = ButtonDefaults.shapes(),
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(modifier = Modifier.width(Spacing.s))
+                        Text("Back to library")
+                    }
+                }
+            }
+        } else if (readingMode == ReadingMode.WEBTOON) {
             val totalPages = viewModel.totalPageCount().coerceAtLeast(comic?.pageCount ?: 0)
             WebtoonReaderView(
                 totalPages = totalPages,
@@ -304,19 +402,35 @@ fun ReaderScreen(
                 loadPage = { pageIdx -> viewModel.getOrLoadPage(pageIdx) },
                 getCachedCutout = { bubbleId -> viewModel.getCachedBubbleCutout(bubbleId) },
                 extractCutout = { bmp, bubble -> viewModel.getOrExtractBubbleCutout(bmp, bubble) },
+                readingDirection = readingDirection,
                 modifier = Modifier.fillMaxSize(),
             )
         } else {
             BoxWithConstraints(
                 modifier = Modifier.fillMaxSize(),
             ) {
+                val density = LocalDensity.current
                 val viewportW = constraints.maxWidth.toFloat().coerceAtLeast(1f)
                 val viewportH = constraints.maxHeight.toFloat().coerceAtLeast(1f)
-                val pageBmp = currentPageBitmap
+                val bubbleHitSlopPx = with(density) { 12.dp.toPx() }
+                val safeDrawingPadding = WindowInsets.safeDrawing.asPaddingValues()
+                val safeTopPx = maxOf(
+                    viewportH * 0.04f,
+                    with(density) { (safeDrawingPadding.calculateTopPadding() + 12.dp).toPx() },
+                )
+                val safeBottomPx = maxOf(
+                    viewportH * 0.04f,
+                    with(density) { (safeDrawingPadding.calculateBottomPadding() + 12.dp).toPx() },
+                )
+
+                val loaded = loadedPageBitmap
+                val pageBmp = loaded?.bitmap
+                val isCurrentPageBitmap = loaded != null && loaded.pageIndex == currentPage
                 val hasValidPage = pageBmp != null &&
                     !pageBmp.isRecycled &&
                     pageBmp.width > 0 &&
                     pageBmp.height > 0
+                val hasCurrentPageBitmap = hasValidPage && isCurrentPageBitmap
 
                 val fitScale = if (hasValidPage) {
                     min(viewportW / pageBmp!!.width.toFloat(), viewportH / pageBmp.height.toFloat())
@@ -328,7 +442,7 @@ fun ReaderScreen(
                 val pageLeft = (viewportW - drawnW) / 2f
                 val pageTop = (viewportH - drawnH) / 2f
 
-                val latestHasValidPage by rememberUpdatedState(hasValidPage)
+                val latestHasCurrentPageBitmap by rememberUpdatedState(hasCurrentPageBitmap)
                 val latestPageLeft by rememberUpdatedState(pageLeft)
                 val latestPageTop by rememberUpdatedState(pageTop)
                 val latestDrawnW by rememberUpdatedState(drawnW)
@@ -340,6 +454,9 @@ fun ReaderScreen(
                 val latestActiveBubbleIndex by rememberUpdatedState(activeBubbleIndex)
                 val latestBubbleZoomEnabled by rememberUpdatedState(bubbleZoomEnabled)
                 val latestPreferredMagnification by rememberUpdatedState(preferredMagnification)
+                val latestReadingDirection by rememberUpdatedState(readingDirection)
+                val latestSafeTopPx by rememberUpdatedState(safeTopPx)
+                val latestSafeBottomPx by rememberUpdatedState(safeBottomPx)
 
                 val topStop = if (!hasValidPage || pageTop <= 1f) {
                     0f
@@ -369,7 +486,7 @@ fun ReaderScreen(
                             detectTapGestures(
                                 onTap = { offset ->
                                     val currentActive = latestActiveBubble
-                                    if (currentActive != null && latestHasValidPage) {
+                                    if (currentActive != null && latestHasCurrentPageBitmap) {
                                         val overlayBounds = computeBubbleZoomOverlayBounds(
                                             origLeft = latestPageLeft + currentActive.normLeft * latestDrawnW,
                                             origTop = latestPageTop + currentActive.normTop * latestDrawnH,
@@ -378,6 +495,8 @@ fun ReaderScreen(
                                             viewportWidth = latestViewportW,
                                             viewportHeight = latestViewportH,
                                             preferredMagnification = latestPreferredMagnification,
+                                            safeTopPx = latestSafeTopPx,
+                                            safeBottomPx = latestSafeBottomPx,
                                         )
                                         val tappedInsideOverlay =
                                             offset.x in overlayBounds.left..(overlayBounds.left + overlayBounds.width) &&
@@ -390,7 +509,7 @@ fun ReaderScreen(
 
                                     if (
                                         latestBubbleZoomEnabled &&
-                                        latestHasValidPage &&
+                                        latestHasCurrentPageBitmap &&
                                         latestPageBubbles.isNotEmpty() &&
                                         offset.x in latestPageLeft..(latestPageLeft + latestDrawnW) &&
                                         offset.y in latestPageTop..(latestPageTop + latestDrawnH)
@@ -401,6 +520,9 @@ fun ReaderScreen(
                                             bubbles = latestPageBubbles,
                                             tapNormX = normX,
                                             tapNormY = normY,
+                                            hitSlopNormX = (bubbleHitSlopPx / latestDrawnW).coerceIn(0f, 0.25f),
+                                            hitSlopNormY = (bubbleHitSlopPx / latestDrawnH).coerceIn(0f, 0.25f),
+                                            pageAspectRatio = (latestDrawnW / latestDrawnH).coerceIn(0.05f, 20f),
                                         )
                                         if (tappedIdx != null) {
                                             if (tappedIdx == latestActiveBubbleIndex) {
@@ -412,11 +534,22 @@ fun ReaderScreen(
                                         }
                                     }
 
+                                    val isRtl = latestReadingDirection == ReadingDirection.RTL
                                     val width = size.width.toFloat().coerceAtLeast(1f)
                                     val fractionX = offset.x / width
                                     when {
-                                        fractionX < 0.35f -> viewModel.stepBackward()
-                                        fractionX > 0.65f -> viewModel.stepForward()
+                                        fractionX < 0.35f -> if (isRtl) {
+                                            viewModel.stepForward()
+                                        } else {
+                                            viewModel.stepBackward()
+                                        }
+
+                                        fractionX > 0.65f -> if (isRtl) {
+                                            viewModel.stepBackward()
+                                        } else {
+                                            viewModel.stepForward()
+                                        }
+
                                         else -> {
                                             if (currentActive != null) {
                                                 viewModel.dismissActiveBubble()
@@ -440,7 +573,7 @@ fun ReaderScreen(
                         filterQuality = FilterQuality.Medium,
                         modifier = Modifier.fillMaxSize(),
                     )
-                    if (activeBubble != null) {
+                    if (activeBubble != null && hasCurrentPageBitmap) {
                         BubbleZoomOverlay(
                             pageBitmap = bmp,
                             activeBubble = activeBubble,
@@ -453,6 +586,8 @@ fun ReaderScreen(
                             preferredMagnification = preferredMagnification,
                             getCachedCutout = { bubbleId -> viewModel.getCachedBubbleCutout(bubbleId) },
                             extractCutout = { bitmap, bubble -> viewModel.getOrExtractBubbleCutout(bitmap, bubble) },
+                            safeTopPx = safeTopPx,
+                            safeBottomPx = safeBottomPx,
                         )
                     }
                 }
@@ -474,10 +609,11 @@ fun ReaderScreen(
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .statusBarsPadding()
+                .displayCutoutPadding()
                 .padding(horizontal = Spacing.l, vertical = Spacing.m),
         ) {
             val activeComic = comic
-            val totalPages = activeComic?.pageCount ?: 1
+            val totalPages = viewModel.totalPageCount().coerceAtLeast(1)
             Surface(
                 shape = MaterialTheme.shapes.extraLarge,
                 color = MaterialTheme.colorScheme.surfaceContainerHigh,
@@ -580,9 +716,11 @@ fun ReaderScreen(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .navigationBarsPadding()
+                .displayCutoutPadding()
                 .padding(horizontal = Spacing.l, vertical = Spacing.m),
         ) {
-            val totalPages = (comic?.pageCount ?: 1).coerceAtLeast(1)
+            val totalPages = viewModel.totalPageCount().coerceAtLeast(1)
+            val maxSettingsCardHeight = (rootMaxHeight - 210.dp).coerceIn(112.dp, 360.dp)
             var sliderPage by remember(currentPage) { mutableFloatStateOf(currentPage.toFloat()) }
 
             Column(
@@ -600,7 +738,10 @@ fun ReaderScreen(
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Column(
-                        modifier = Modifier.padding(horizontal = Spacing.l, vertical = Spacing.m),
+                        modifier = Modifier
+                            .heightIn(max = maxSettingsCardHeight)
+                            .verticalScroll(rememberScrollState())
+                            .padding(horizontal = Spacing.l, vertical = Spacing.m),
                         verticalArrangement = Arrangement.spacedBy(Spacing.m),
                     ) {
                         Row(

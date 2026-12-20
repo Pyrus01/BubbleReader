@@ -3,6 +3,7 @@ package com.bubblereader.ui.navigation
 import android.app.Application
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
@@ -28,7 +29,11 @@ fun BubbleReaderNavGraph() {
             LibraryScreen(
                 viewModel = libraryViewModel,
                 onOpenComic = { comicId ->
-                    navController.navigate(Routes.reader(comicId))
+                    if (navController.currentBackStackEntry?.lifecycle?.currentState == Lifecycle.State.RESUMED) {
+                        navController.navigate(Routes.reader(comicId)) {
+                            launchSingleTop = true
+                        }
+                    }
                 },
             )
         }
@@ -43,7 +48,13 @@ fun BubbleReaderNavGraph() {
             )
             ReaderScreen(
                 viewModel = readerViewModel,
-                onNavigateBack = { navController.popBackStack() },
+                onNavigateBack = {
+                    if (navController.currentBackStackEntry?.lifecycle?.currentState == Lifecycle.State.RESUMED &&
+                        navController.previousBackStackEntry != null
+                    ) {
+                        navController.popBackStack()
+                    }
+                },
             )
         }
     }

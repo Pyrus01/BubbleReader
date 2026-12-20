@@ -10,13 +10,13 @@ object NaturalSortComparator : Comparator<String> {
         while (ia < la && ib < lb) {
             val ca = a[ia]
             val cb = b[ib]
-            if (ca.isDigit() && cb.isDigit()) {
+            if (ca.isAsciiDigit() && cb.isAsciiDigit()) {
                 val startA = ia
-                while (ia < la && a[ia].isDigit()) {
+                while (ia < la && a[ia].isAsciiDigit()) {
                     ia++
                 }
                 val startB = ib
-                while (ib < lb && b[ib].isDigit()) {
+                while (ib < lb && b[ib].isAsciiDigit()) {
                     ib++
                 }
                 val numCmp = compareNumericRuns(a, startA, ia, b, startB, ib)
@@ -34,6 +34,8 @@ object NaturalSortComparator : Comparator<String> {
         }
         return (la - ia).compareTo(lb - ib)
     }
+
+    private fun Char.isAsciiDigit(): Boolean = this in '0'..'9'
 
     private fun compareNumericRuns(
         a: String,

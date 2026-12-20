@@ -17,7 +17,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -47,12 +46,17 @@ internal fun computeBubbleZoomOverlayBounds(
     viewportWidth: Float,
     viewportHeight: Float,
     preferredMagnification: Float,
+    safeTopPx: Float = viewportHeight * 0.09f,
+    safeBottomPx: Float = viewportHeight * 0.09f,
 ): ScreenRect {
     val safeOrigW = origWidth.coerceAtLeast(1f)
     val safeOrigH = origHeight.coerceAtLeast(1f)
+    val clampedTopInset = safeTopPx.coerceIn(0f, viewportHeight * 0.35f)
+    val clampedBottomInset = safeBottomPx.coerceIn(0f, viewportHeight * 0.35f)
+    val availableH = (viewportHeight - clampedTopInset - clampedBottomInset).coerceAtLeast(viewportHeight * 0.3f)
     val maxScaleW = (viewportWidth * 0.92f) / safeOrigW
-    val maxScaleH = (viewportHeight * 0.82f) / safeOrigH
-    val targetScale = min(preferredMagnification, min(maxScaleW, maxScaleH)).coerceAtLeast(1f)
+    val maxScaleH = availableH / safeOrigH
+    val targetScale = min(preferredMagnification, min(maxScaleW, maxScaleH)).coerceAtLeast(0.1f)
 
     val targetW = safeOrigW * targetScale
     val targetH = safeOrigH * targetScale
@@ -64,9 +68,10 @@ internal fun computeBubbleZoomOverlayBounds(
     val maxCx = viewportWidth - targetW / 2f - viewportWidth * 0.04f
     val targetCx = if (minCx <= maxCx) origCx.coerceIn(minCx, maxCx) else viewportWidth / 2f
 
-    val minCy = targetH / 2f + viewportHeight * 0.09f
-    val maxCy = viewportHeight - targetH / 2f - viewportHeight * 0.09f
-    val targetCy = if (minCy <= maxCy) origCy.coerceIn(minCy, maxCy) else viewportHeight / 2f
+    val minCy = clampedTopInset + targetH / 2f
+    val maxCy = viewportHeight - clampedBottomInset - targetH / 2f
+    val safeCenterY = clampedTopInset + (viewportHeight - clampedTopInset - clampedBottomInset) / 2f
+    val targetCy = if (minCy <= maxCy) origCy.coerceIn(minCy, maxCy) else safeCenterY
 
     return ScreenRect(
         left = targetCx - targetW / 2f,
@@ -90,6 +95,8 @@ fun BubbleZoomOverlay(
     preferredMagnification: Float,
     getCachedCutout: (Long) -> BubbleCutout?,
     extractCutout: suspend (Bitmap, BubbleEntity) -> BubbleCutout?,
+    safeTopPx: Float = viewportHeight * 0.09f,
+    safeBottomPx: Float = viewportHeight * 0.09f,
 ) {
     val density = LocalDensity.current
     val motionScheme = MaterialTheme.motionScheme
@@ -117,10 +124,12 @@ fun BubbleZoomOverlay(
         viewportWidth = viewportWidth,
         viewportHeight = viewportHeight,
         preferredMagnification = preferredMagnification,
+        safeTopPx = safeTopPx,
+        safeBottomPx = safeBottomPx,
     )
     val targetW = targetBounds.width
     val targetH = targetBounds.height
-    val targetScale = (targetW / safeOrigW).coerceAtLeast(1f)
+    val targetScale = (targetW / safeOrigW).coerceAtLeast(0.1f)
 
     val origCx = origLeft + safeOrigW / 2f
     val origCy = origTop + safeOrigH / 2f
@@ -207,8 +216,7 @@ fun BubbleZoomOverlay(
 
         val ambientShadowPaint = remember { Paint(Paint.ANTI_ALIAS_FLAG) }
         val contactShadowPaint = remember { Paint(Paint.ANTI_ALIAS_FLAG) }
-        var lastAmbientBlur by remember { mutableFloatStateOf(-1f) }
-        var lastContactBlur by remember { mutableFloatStateOf(-1f) }
+        val lastBlurRadii = remember { FloatArray(2) { -1f } }
 
         Box(
             modifier = Modifier
@@ -224,9 +232,9 @@ fun BubbleZoomOverlay(
                 .drawBehind {
                     if (clampedT > 0.01f) {
                         val safeAmbientBlur = ambientBlurPx.coerceAtLeast(1f)
-                        if (abs(safeAmbientBlur - lastAmbientBlur) > 0.5f) {
+                        if (abs(safeAmbientBlur - lastBlurRadii[0]) > 0.5f) {
                             ambientShadowPaint.maskFilter = BlurMaskFilter(safeAmbientBlur, BlurMaskFilter.Blur.NORMAL)
-                            lastAmbientBlur = safeAmbientBlur
+                            lastBlurRadii[0] = safeAmbientBlur
                         }
                         ambientShadowPaint.color = AndroidColor.argb(
                             (128f * clampedT).roundToInt().coerceIn(0, 255),
@@ -235,9 +243,9 @@ fun BubbleZoomOverlay(
                             0,
                         )
                         val safeContactBlur = contactBlurPx.coerceAtLeast(1f)
-                        if (abs(safeContactBlur - lastContactBlur) > 0.5f) {
+                        if (abs(safeContactBlur - lastBlurRadii[1]) > 0.5f) {
                             contactShadowPaint.maskFilter = BlurMaskFilter(safeContactBlur, BlurMaskFilter.Blur.NORMAL)
-                            lastContactBlur = safeContactBlur
+                            lastBlurRadii[1] = safeContactBlur
                         }
                         contactShadowPaint.color = AndroidColor.argb(
                             (96f * clampedT).roundToInt().coerceIn(0, 255),

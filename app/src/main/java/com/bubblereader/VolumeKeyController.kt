@@ -28,4 +28,9 @@ class VolumeKeyController {
             else -> false
         }
     }
+
+    fun dispatchKeyUp(keyCode: Int): Boolean {
+        if (activeListener == null) return false
+        return keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN
+    }
 }

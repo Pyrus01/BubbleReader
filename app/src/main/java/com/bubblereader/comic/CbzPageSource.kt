@@ -14,19 +14,32 @@ import kotlin.math.max
 import kotlin.math.roundToInt
 
 class CbzPageSource(file: File) : ComicPageSource {
-    private val zipFile = ZipFile(file)
-    private val imageEntries: List<ZipEntry> = zipFile.entries()
-        .asSequence()
-        .filter { entry -> !entry.isDirectory && isSupportedImageEntry(entry.name) }
-        .sortedWith(compareBy(NaturalSortComparator) { it.name })
-        .toList()
+    private val zipFile: ZipFile
+    private val imageEntries: List<ZipEntry>
     private val dimensionsCache = ConcurrentHashMap<Int, PageDimensions>()
+    @Volatile
+    private var closed = false
+
+    init {
+        val openedZip = ZipFile(file)
+        try {
+            imageEntries = openedZip.entries()
+                .asSequence()
+                .filter { entry -> !entry.isDirectory && isSupportedImageEntry(entry.name) }
+                .sortedWith(compareBy(NaturalSortComparator) { it.name })
+                .toList()
+            zipFile = openedZip
+        } catch (t: Throwable) {
+            runCatching { openedZip.close() }
+            throw t
+        }
+    }
 
     override val pageCount: Int
-        get() = imageEntries.size
+        get() = if (closed) 0 else imageEntries.size
 
     override fun getPageDimensions(pageIndex: Int): PageDimensions? {
-        if (pageIndex !in imageEntries.indices) return null
+        if (closed || pageIndex !in imageEntries.indices) return null
         dimensionsCache[pageIndex]?.let { return it }
 
         val entry = imageEntries[pageIndex]
@@ -34,18 +47,19 @@ class CbzPageSource(file: File) : ComicPageSource {
             inJustDecodeBounds = true
         }
         runCatching {
+            if (closed) return null
             zipFile.getInputStream(entry).use { stream ->
                 BitmapFactory.decodeStream(stream, null, opts)
             }
         }
-        if (opts.outWidth <= 0 || opts.outHeight <= 0) return null
+        if (closed || opts.outWidth <= 0 || opts.outHeight <= 0) return null
         return PageDimensions(opts.outWidth, opts.outHeight).also {
             dimensionsCache[pageIndex] = it
         }
     }
 
     override fun decodePage(pageIndex: Int, maxDimension: Int): Bitmap? {
-        if (pageIndex !in imageEntries.indices) return null
+        if (closed || pageIndex !in imageEntries.indices) return null
         val entry = imageEntries[pageIndex]
         val dims = getPageDimensions(pageIndex) ?: return null
         val sampleSize = computeInSampleSize(dims.width, dims.height, maxDimension)
@@ -53,9 +67,12 @@ class CbzPageSource(file: File) : ComicPageSource {
             inSampleSize = sampleSize
             inPreferredConfig = Bitmap.Config.ARGB_8888
         }
-        val decoded = zipFile.getInputStream(entry).use { stream ->
-            BitmapFactory.decodeStream(stream, null, decodeOpts)
-        } ?: return null
+        val decoded = runCatching {
+            if (closed) return null
+            zipFile.getInputStream(entry).use { stream ->
+                BitmapFactory.decodeStream(stream, null, decodeOpts)
+            }
+        }.getOrNull() ?: return null
 
         val maxSide = max(decoded.width, decoded.height)
         if (maxDimension <= 0 || maxSide <= maxDimension) {
@@ -77,7 +94,7 @@ class CbzPageSource(file: File) : ComicPageSource {
         srcBottom: Int,
         maxWidth: Int,
     ): Bitmap? {
-        if (pageIndex !in imageEntries.indices) return null
+        if (closed || pageIndex !in imageEntries.indices) return null
         val dims = getPageDimensions(pageIndex) ?: return null
         val clampedTop = srcTop.coerceIn(0, (dims.height - 1).coerceAtLeast(0))
         val clampedBottom = srcBottom.coerceIn(clampedTop + 1, dims.height)
@@ -85,6 +102,7 @@ class CbzPageSource(file: File) : ComicPageSource {
         val regionSample = computeWidthSampleSize(dims.width, maxWidth)
 
         val regionBitmap = runCatching {
+            if (closed) return null
             zipFile.getInputStream(imageEntries[pageIndex]).use { stream ->
                 val decoder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                     BitmapRegionDecoder.newInstance(stream)
@@ -106,7 +124,7 @@ class CbzPageSource(file: File) : ComicPageSource {
                     }
                 }
             }
-        }.getOrNull() ?: return super.decodePageRegion(pageIndex, srcTop, srcBottom, maxWidth)
+        }.getOrNull() ?: return if (closed) null else super.decodePageRegion(pageIndex, srcTop, srcBottom, maxWidth)
 
         if (maxWidth <= 0 || regionBitmap.width <= maxWidth) {
             return regionBitmap
@@ -121,8 +139,10 @@ class CbzPageSource(file: File) : ComicPageSource {
     }
 
     override fun close() {
+        if (closed) return
+        closed = true
         dimensionsCache.clear()
-        zipFile.close()
+        runCatching { zipFile.close() }
     }
 
     companion object {

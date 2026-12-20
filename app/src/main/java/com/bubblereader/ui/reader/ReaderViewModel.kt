@@ -15,6 +15,8 @@ import com.bubblereader.data.model.ReadingDirection
 import com.bubblereader.data.model.ReadingMode
 import com.bubblereader.data.repository.ComicRepository
 import com.bubblereader.detection.BubbleSorter
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -24,6 +26,12 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+data class LoadedPageBitmap(
+    val pageIndex: Int,
+    val bitmap: Bitmap,
+)
 
 class ReaderViewModel(
     application: Application,
@@ -72,8 +80,8 @@ class ReaderViewModel(
     private val _hudVisible = MutableStateFlow(false)
     val hudVisible: StateFlow<Boolean> = _hudVisible.asStateFlow()
 
-    private val _currentPageBitmap = MutableStateFlow<Bitmap?>(null)
-    val currentPageBitmap: StateFlow<Bitmap?> = _currentPageBitmap.asStateFlow()
+    private val _loadedPageBitmap = MutableStateFlow<LoadedPageBitmap?>(null)
+    val loadedPageBitmap: StateFlow<LoadedPageBitmap?> = _loadedPageBitmap.asStateFlow()
 
     private val _pageEdgeColors = MutableStateFlow<PageEdgeColors?>(null)
     val pageEdgeColors: StateFlow<PageEdgeColors?> = _pageEdgeColors.asStateFlow()
@@ -81,8 +89,12 @@ class ReaderViewModel(
     private val _isPageLoading = MutableStateFlow(true)
     val isPageLoading: StateFlow<Boolean> = _isPageLoading.asStateFlow()
 
+    private val _loadError = MutableStateFlow<String?>(null)
+    val loadError: StateFlow<String?> = _loadError.asStateFlow()
+
     private var pageCache: PageBitmapCache? = null
     private var initializedFromComic: Boolean = false
+    private var loadPageJob: Job? = null
     private var webtoonPersistPageJob: Job? = null
 
     init {
@@ -90,10 +102,26 @@ class ReaderViewModel(
             comic.collect { entity ->
                 if (entity != null && !initializedFromComic) {
                     initializedFromComic = true
+                    _loadError.value = null
                     pageCache?.close()
-                    val cache = PageBitmapCache(entity.localFilePath, entity.format, app.cacheDir)
+                    pageCache = null
+                    val cacheResult = withContext(Dispatchers.IO) {
+                        runCatching {
+                            PageBitmapCache(entity.localFilePath, entity.format, app.cacheDir)
+                        }
+                    }
+                    cacheResult.exceptionOrNull()?.let { err ->
+                        if (err is CancellationException) throw err
+                    }
+                    val cache = cacheResult.getOrElse { err ->
+                        _isPageLoading.value = false
+                        _loadError.value = err.message?.takeIf { it.isNotBlank() }
+                            ?: "Unable to open comic file."
+                        return@collect
+                    }
                     pageCache = cache
-                    val startPage = entity.lastReadPage.coerceIn(0, (entity.pageCount - 1).coerceAtLeast(0))
+                    val totalPages = cache.pageCount.coerceAtLeast(entity.pageCount)
+                    val startPage = entity.lastReadPage.coerceIn(0, (totalPages - 1).coerceAtLeast(0))
                     _readingMode.value = entity.readingMode
                     _currentPage.value = startPage
                     _webtoonJumpRequest.value = WebtoonJumpRequest(
@@ -240,13 +268,17 @@ class ReaderViewModel(
         val pageBubbles = bubblesByPage.value[pageIndex] ?: emptyList()
         if (bubbleIndex !in pageBubbles.indices) return
         _hudVisible.value = false
+        val pageChanged = pageIndex != _currentPage.value
         _currentPage.value = pageIndex
         _activeBubbleIndex.value = bubbleIndex
+        if (pageChanged) {
+            persistLastReadPageDebounced(pageIndex)
+        }
         val cache = pageCache ?: return
         viewModelScope.launch {
             val pageBitmap = cache.getOrLoadPage(pageIndex)
             if (pageBitmap != null && !pageBitmap.isRecycled && _currentPage.value == pageIndex) {
-                _currentPageBitmap.value = pageBitmap
+                _loadedPageBitmap.value = LoadedPageBitmap(pageIndex, pageBitmap)
                 prewarmNextBubble(pageIndex, bubbleIndex, pageBitmap)
             }
         }
@@ -280,9 +312,20 @@ class ReaderViewModel(
         val prev = activeIdx - 1
         if (prev in pageBubbles.indices) {
             focusBubbleInWebtoon(page, prev)
-        } else {
-            dismissActiveBubble()
+            return
         }
+        for (p in (page - 1) downTo 0) {
+            val prevPageBubbles = bubblesByPage.value[p] ?: emptyList()
+            if (prevPageBubbles.isNotEmpty()) {
+                _webtoonJumpRequest.value = WebtoonJumpRequest(
+                    pageIndex = p,
+                    nonce = _webtoonJumpRequest.value.nonce + 1,
+                )
+                focusBubbleInWebtoon(p, prevPageBubbles.lastIndex)
+                return
+            }
+        }
+        dismissActiveBubble()
     }
 
     fun focusBubble(bubbleIndex: Int) {
@@ -408,7 +451,8 @@ class ReaderViewModel(
 
     private fun loadPage(pageIndex: Int) {
         val cache = pageCache ?: return
-        viewModelScope.launch {
+        loadPageJob?.cancel()
+        loadPageJob = viewModelScope.launch {
             _isPageLoading.value = true
             val bitmap = cache.getOrLoadPage(pageIndex)
             val edgeColors = if (bitmap != null && !bitmap.isRecycled) {
@@ -417,7 +461,11 @@ class ReaderViewModel(
                 null
             }
             if (_currentPage.value == pageIndex) {
-                _currentPageBitmap.value = bitmap
+                _loadedPageBitmap.value = if (bitmap != null && !bitmap.isRecycled) {
+                    LoadedPageBitmap(pageIndex, bitmap)
+                } else {
+                    null
+                }
                 if (edgeColors != null) {
                     _pageEdgeColors.value = edgeColors
                 }
@@ -425,8 +473,8 @@ class ReaderViewModel(
                 if (bitmap != null && !bitmap.isRecycled) {
                     prewarmNextBubble(pageIndex, _activeBubbleIndex.value, bitmap)
                 }
+                cache.prefetchAdjacent(pageIndex)
             }
-            cache.prefetchAdjacent(pageIndex)
         }
     }
 
@@ -437,7 +485,10 @@ class ReaderViewModel(
     ) {
         if (!_bubbleZoomEnabled.value) return
         val cache = pageCache ?: return
-        val bitmap = explicitBitmap ?: _currentPageBitmap.value ?: return
+        val bitmap = explicitBitmap ?: _loadedPageBitmap.value
+            ?.takeIf { it.pageIndex == pageIndex }
+            ?.bitmap
+            ?: return
         if (bitmap.isRecycled || _currentPage.value != pageIndex) return
         val pageBubbles = bubblesByPage.value[pageIndex] ?: emptyList()
         val nextIndex = currentBubbleIndex + 1
@@ -447,6 +498,7 @@ class ReaderViewModel(
     }
 
     override fun onCleared() {
+        loadPageJob?.cancel()
         webtoonPersistPageJob?.cancel()
         pageCache?.close()
         pageCache = null

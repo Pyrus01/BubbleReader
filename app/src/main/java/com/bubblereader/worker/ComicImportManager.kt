@@ -4,12 +4,14 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.net.Uri
 import android.provider.OpenableColumns
+import android.util.Log
 import androidx.room.withTransaction
 import androidx.work.BackoffPolicy
 import androidx.work.ExistingWorkPolicy
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
+import com.bubblereader.comic.CbrPageSource
 import com.bubblereader.comic.ComicFormatDetector
 import com.bubblereader.comic.ComicPageSourceFactory
 import com.bubblereader.comic.NaturalSortComparator
@@ -25,6 +27,7 @@ import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -46,7 +49,9 @@ class ComicImportManager(
 
     fun inspectPickedUri(uri: Uri): PendingComicImport? {
         val displayName = resolveDisplayName(uri) ?: "Untitled Comic"
-        val mimeType = appContext.contentResolver.getType(uri) ?: ""
+        val mimeType = runCatching {
+            appContext.contentResolver.getType(uri)
+        }.getOrNull().orEmpty()
         val format = ComicFormatDetector.detectFromMetadata(displayName, mimeType)
             ?: sniffFormatFromUri(uri)
             ?: return null
@@ -99,7 +104,7 @@ class ComicImportManager(
         val destFile = File(comicsDir, "$fileId.$initialExt")
         val coverFile = File(coversDir, "$fileId.jpg")
 
-        try {
+        val comicId = try {
             val inputStream = appContext.contentResolver.openInputStream(pending.uri)
                 ?: throw IOException("Cannot read selected comic file.")
             inputStream.use { input ->
@@ -118,8 +123,11 @@ class ComicImportManager(
                 val coverBitmap = source.decodePage(0, COVER_MAX_DIMENSION)
                 if (coverBitmap != null) {
                     try {
-                        FileOutputStream(coverFile).use { out ->
+                        val compressed = FileOutputStream(coverFile).use { out ->
                             coverBitmap.compress(Bitmap.CompressFormat.JPEG, 85, out)
+                        }
+                        if (!compressed) {
+                            coverFile.delete()
                         }
                     } finally {
                         if (!coverBitmap.isRecycled) {
@@ -134,7 +142,7 @@ class ComicImportManager(
             val entity = ComicEntity(
                 title = resolvedTitle,
                 localFilePath = destFile.absolutePath,
-                coverImagePath = if (coverFile.exists()) coverFile.absolutePath else "",
+                coverImagePath = if (coverFile.exists() && coverFile.length() > 0L) coverFile.absolutePath else "",
                 format = actualFormat,
                 pageCount = pageCount,
                 readingDirection = readingDirection,
@@ -145,14 +153,27 @@ class ComicImportManager(
                 lastReadPage = 0,
                 createdAt = nextMonotonicTimestamp(),
             )
-            val comicId = comicDao.insertComic(entity)
-            enqueueQueueProcessing()
-            Result.success(comicId)
-        } catch (t: Throwable) {
+            comicDao.insertComic(entity)
+        } catch (ce: CancellationException) {
+            runCatching { CbrPageSource.clearCacheForFile(appContext.cacheDir, destFile) }
             destFile.delete()
             coverFile.delete()
-            Result.failure(t)
+            throw ce
+        } catch (t: Throwable) {
+            runCatching { CbrPageSource.clearCacheForFile(appContext.cacheDir, destFile) }
+            destFile.delete()
+            coverFile.delete()
+            return@withContext Result.failure(t)
         }
+
+        try {
+            enqueueQueueProcessing()
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Log.w(TAG, "Comic $comicId imported, but failed to enqueue background indexing", t)
+        }
+        Result.success(comicId)
     }
 
     suspend fun importComicsBatch(
@@ -276,9 +297,14 @@ class ComicImportManager(
         return runCatching {
             appContext.contentResolver.openInputStream(uri)?.use { stream ->
                 val header = ByteArray(8)
-                val read = stream.read(header)
-                if (read >= 4) {
-                    ComicFormatDetector.detectFromMagicBytes(header.copyOf(read))
+                var totalRead = 0
+                while (totalRead < header.size) {
+                    val read = stream.read(header, totalRead, header.size - totalRead)
+                    if (read <= 0) break
+                    totalRead += read
+                }
+                if (totalRead >= 4) {
+                    ComicFormatDetector.detectFromMagicBytes(header.copyOf(totalRead))
                 } else {
                     null
                 }
@@ -287,27 +313,31 @@ class ComicImportManager(
     }
 
     private fun resolveDisplayName(uri: Uri): String? {
-        appContext.contentResolver.query(
-            uri,
-            arrayOf(OpenableColumns.DISPLAY_NAME),
-            null,
-            null,
-            null,
-        )?.use { cursor ->
-            if (cursor.moveToFirst()) {
-                val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                if (idx >= 0) {
-                    val name = cursor.getString(idx)
-                    if (!name.isNullOrBlank()) {
-                        return name
+        val queriedName = runCatching {
+            appContext.contentResolver.query(
+                uri,
+                arrayOf(OpenableColumns.DISPLAY_NAME),
+                null,
+                null,
+                null,
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0) {
+                        cursor.getString(idx)?.takeIf { it.isNotBlank() }
+                    } else {
+                        null
                     }
+                } else {
+                    null
                 }
             }
-        }
-        return uri.lastPathSegment?.substringAfterLast('/')
+        }.getOrNull()
+        return queriedName ?: uri.lastPathSegment?.substringAfterLast('/')
     }
 
     companion object {
+        private const val TAG = "ComicImportManager"
         private const val COVER_MAX_DIMENSION = 512
     }
 }

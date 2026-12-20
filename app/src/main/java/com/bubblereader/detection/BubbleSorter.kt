@@ -8,7 +8,7 @@ import kotlin.math.min
 object BubbleSorter {
     const val CURRENT_SORT_VERSION = 3
     const val VERTICAL_OVERLAP_THRESHOLD = 0.45f
-    private const val SIDE_BY_SIDE_MAX_HORIZ_OVERLAP = 0.15f
+    private const val SIDE_BY_SIDE_MAX_HORIZ_OVERLAP = 0.30f
     private const val SIDE_BY_SIDE_MAX_CENTER_Y_RATIO = 0.42f
     private const val CLUSTER_MIN_HORIZ_OVERLAP = 0.10f
     private const val CLUSTER_MAX_VERT_GAP = 0.035f
@@ -167,7 +167,6 @@ object BubbleSorter {
             val orderedMembers = sortRectItemsByTiers(
                 items = members.map { it.toRectBox() to it },
                 readingDirection = readingDirection,
-                requireSideBySide = true,
             )
             val bounds = RectBox(
                 left = orderedMembers.minOf { it.normLeft },
@@ -181,7 +180,6 @@ object BubbleSorter {
         return sortRectItemsByTiers(
             items = clusterItems,
             readingDirection = readingDirection,
-            requireSideBySide = true,
         ).flatten()
     }
 
@@ -191,8 +189,12 @@ object BubbleSorter {
         if (hOverlap < CLUSTER_MIN_HORIZ_OVERLAP * minW) {
             return false
         }
+        val vOverlap = min(a.bottom, b.bottom) - max(a.top, b.top)
+        if (vOverlap >= VERTICAL_OVERLAP_THRESHOLD * min(a.height, b.height)) {
+            return false
+        }
         val vGap = max(0f, max(a.top, b.top) - min(a.bottom, b.bottom))
-        return vGap <= CLUSTER_MAX_VERT_GAP && !areSideBySide(a, b)
+        return vGap <= CLUSTER_MAX_VERT_GAP
     }
 
     private fun areSideBySide(a: RectBox, b: RectBox): Boolean {
@@ -213,28 +215,24 @@ object BubbleSorter {
     private fun <T> sortRectItemsByTiers(
         items: List<Pair<RectBox, T>>,
         readingDirection: ReadingDirection,
-        requireSideBySide: Boolean,
     ): List<T> {
         if (items.size <= 1) return items.map { it.second }
 
-        val topSorted = items.sortedWith(
-            compareBy<Pair<RectBox, T>> { it.first.verticalReadingScore }
+        val topComparator = when (readingDirection) {
+            ReadingDirection.RTL -> compareBy<Pair<RectBox, T>> { it.first.verticalReadingScore }
                 .thenBy { it.first.top }
-                .thenBy { it.first.left },
-        )
+                .thenByDescending { it.first.right }
+            ReadingDirection.LTR -> compareBy<Pair<RectBox, T>> { it.first.verticalReadingScore }
+                .thenBy { it.first.top }
+                .thenBy { it.first.left }
+        }
+        val topSorted = items.sortedWith(topComparator)
 
         val tiers = ArrayList<MutableList<Pair<RectBox, T>>>()
         for (entry in topSorted) {
             val box = entry.first
             val matchingTier = tiers.lastOrNull { tier ->
-                tier.all { existing ->
-                    if (requireSideBySide) {
-                        areSideBySide(existing.first, box)
-                    } else {
-                        val vOverlap = min(existing.first.bottom, box.bottom) - max(existing.first.top, box.top)
-                        vOverlap >= min(existing.first.height, box.height) * VERTICAL_OVERLAP_THRESHOLD
-                    }
-                }
+                tier.all { existing -> areSideBySide(existing.first, box) }
             }
             if (matchingTier != null) {
                 matchingTier.add(entry)

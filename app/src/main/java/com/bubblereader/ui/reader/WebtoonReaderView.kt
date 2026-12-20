@@ -7,6 +7,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateCentroid
 import androidx.compose.foundation.gestures.calculateCentroidSize
 import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
@@ -24,6 +25,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.lazy.LazyColumn
@@ -44,11 +46,13 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -60,6 +64,7 @@ import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerId
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.ContentScale
@@ -67,6 +72,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import com.bubblereader.comic.PageDimensions
 import com.bubblereader.data.db.BubbleEntity
+import com.bubblereader.data.model.ReadingDirection
 import com.bubblereader.ui.theme.Spacing
 import com.bubblereader.ui.theme.monoSmallStyle
 import kotlin.math.abs
@@ -108,6 +114,7 @@ fun WebtoonReaderView(
     loadPage: suspend (Int) -> Bitmap?,
     getCachedCutout: (Long) -> BubbleCutout?,
     extractCutout: suspend (Bitmap, BubbleEntity) -> BubbleCutout?,
+    readingDirection: ReadingDirection = ReadingDirection.LTR,
     modifier: Modifier = Modifier,
 ) {
     val coroutineScope = rememberCoroutineScope()
@@ -140,12 +147,14 @@ fun WebtoonReaderView(
 
     var zoomScale by remember { mutableFloatStateOf(1f) }
     var panX by remember { mutableFloatStateOf(0f) }
+    var panY by remember { mutableFloatStateOf(0f) }
     var zoomAnimJob by remember { mutableStateOf<Job?>(null) }
 
-    var lastHandledJumpNonce by remember { mutableStateOf(-1) }
-    var lastAnchoredListIndex by remember { mutableStateOf<Int?>(null) }
-    var userHasScrolled by remember { mutableStateOf(false) }
-    var isProgrammaticScroll by remember { mutableStateOf(false) }
+    var lastHandledJumpNonce by rememberSaveable { mutableIntStateOf(-1) }
+    var lastAnchoredListIndex by rememberSaveable { mutableIntStateOf(-1) }
+    var userHasScrolled by rememberSaveable { mutableStateOf(false) }
+    var programmaticScrollCount by remember { mutableIntStateOf(0) }
+    var pendingSingleTapJob by remember { mutableStateOf<Job?>(null) }
 
     LaunchedEffect(zoomScale) {
         onZoomScaleChanged(zoomScale)
@@ -163,11 +172,11 @@ fun WebtoonReaderView(
                 userHasScrolled = false
             }
             lastAnchoredListIndex = targetIdx
-            isProgrammaticScroll = true
+            programmaticScrollCount++
             try {
                 listState.scrollToItem(targetIdx)
             } finally {
-                isProgrammaticScroll = false
+                programmaticScrollCount = (programmaticScrollCount - 1).coerceAtLeast(0)
             }
         }
     }
@@ -176,16 +185,20 @@ fun WebtoonReaderView(
         snapshotFlow { listState.isScrollInProgress }
             .distinctUntilChanged()
             .collect { scrolling ->
-                if (scrolling && !isProgrammaticScroll) {
-                    userHasScrolled = true
-                    onHideHud()
-                    onDismissBubble()
+                if (scrolling) {
+                    pendingSingleTapJob?.cancel()
+                    if (programmaticScrollCount == 0) {
+                        userHasScrolled = true
+                        onHideHud()
+                        onDismissBubble()
+                    }
                 }
             }
     }
 
     val latestSlicesByPage by rememberUpdatedState(slicesByPage)
     val latestOnVisiblePageChanged by rememberUpdatedState(onVisiblePageChanged)
+    val latestCurrentPage by rememberUpdatedState(currentPage)
 
     LaunchedEffect(listState, slices) {
         if (slices.isEmpty()) return@LaunchedEffect
@@ -203,7 +216,7 @@ fun WebtoonReaderView(
                 visibleItems = visibleStripItems,
                 viewportTop = info.viewportStartOffset,
                 viewportBottom = info.viewportEndOffset,
-                fallbackPage = currentPage,
+                fallbackPage = latestCurrentPage,
             )
         }
             .distinctUntilChanged()
@@ -223,14 +236,52 @@ fun WebtoonReaderView(
         val sidePaddingPx = with(density) { sidePaddingDp.toPx() }
         val stripWidthPx = (viewportW - 2f * sidePaddingPx).coerceAtLeast(1f)
         val pageGapDp = if (pageGapEnabled) 8.dp else 0.dp
+        val pageGapPx = with(density) { pageGapDp.toPx() }
+        val bubbleHitSlopPx = with(density) { 12.dp.toPx() }
         val statusBarTopPadding = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
         val navBarBottomPadding = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+        val safeDrawingPadding = WindowInsets.safeDrawing.asPaddingValues()
+        val safeTopPx = maxOf(
+            viewportH * 0.04f,
+            with(density) { (safeDrawingPadding.calculateTopPadding() + 12.dp).toPx() },
+        )
+        val safeBottomPx = maxOf(
+            viewportH * 0.04f,
+            with(density) { (safeDrawingPadding.calculateBottomPadding() + 12.dp).toPx() },
+        )
 
-        fun animateZoomTo(targetScale: Float, targetPanX: Float) {
+        fun applyZoomedVerticalDelta(deltaY: Float, scale: Float) {
+            if (abs(deltaY) <= 0.05f || scale <= 1.001f) return
+            var remainingY = deltaY
+            if (remainingY > 0f && panY < 0f) {
+                val unwind = minOf(remainingY, -panY)
+                panY += unwind
+                remainingY -= unwind
+            } else if (remainingY < 0f && panY > 0f) {
+                val unwind = maxOf(remainingY, -panY)
+                panY += unwind
+                remainingY -= unwind
+            }
+            if (abs(remainingY) > 0.05f) {
+                val requestedScroll = -remainingY / scale
+                val consumedScroll = listState.dispatchRawDelta(requestedScroll)
+                val unconsumedScreenY = -(requestedScroll - consumedScroll) * scale
+                if (abs(unconsumedScreenY) > 0.05f) {
+                    panY = WebtoonStripPlanner.clampWebtoonPanY(
+                        panY = panY + unconsumedScreenY,
+                        viewportHeight = viewportH,
+                        zoomScale = scale,
+                    )
+                }
+            }
+        }
+
+        fun animateZoomTo(targetScale: Float, targetPanX: Float, targetPanY: Float = 0f) {
             zoomAnimJob?.cancel()
             zoomAnimJob = coroutineScope.launch {
                 val startScale = zoomScale
                 val startPanX = panX
+                val startPanY = panY
                 Animatable(0f).animateTo(
                     targetValue = 1f,
                     animationSpec = motionScheme.defaultSpatialSpec(),
@@ -242,9 +293,15 @@ fun WebtoonReaderView(
                         viewportWidth = viewportW,
                         zoomScale = zoomScale,
                     )
+                    panY = WebtoonStripPlanner.clampWebtoonPanY(
+                        panY = startPanY + (targetPanY - startPanY) * f,
+                        viewportHeight = viewportH,
+                        zoomScale = zoomScale,
+                    )
                 }
                 zoomScale = targetScale
                 panX = WebtoonStripPlanner.clampWebtoonPanX(targetPanX, viewportW, targetScale)
+                panY = WebtoonStripPlanner.clampWebtoonPanY(targetPanY, viewportH, targetScale)
             }
         }
 
@@ -253,26 +310,26 @@ fun WebtoonReaderView(
                 when (command) {
                     WebtoonBeatCommand.SCROLL_DOWN -> {
                         onHideHud()
-                        isProgrammaticScroll = true
+                        programmaticScrollCount++
                         try {
                             listState.animateScrollBy(0.75f * viewportH)
                         } finally {
-                            isProgrammaticScroll = false
+                            programmaticScrollCount = (programmaticScrollCount - 1).coerceAtLeast(0)
                         }
                     }
 
                     WebtoonBeatCommand.SCROLL_UP -> {
                         onHideHud()
-                        isProgrammaticScroll = true
+                        programmaticScrollCount++
                         try {
                             listState.animateScrollBy(-0.75f * viewportH)
                         } finally {
-                            isProgrammaticScroll = false
+                            programmaticScrollCount = (programmaticScrollCount - 1).coerceAtLeast(0)
                         }
                     }
 
                     WebtoonBeatCommand.RESET_ZOOM -> {
-                        animateZoomTo(1f, 0f)
+                        animateZoomTo(1f, 0f, 0f)
                     }
                 }
             }
@@ -284,12 +341,17 @@ fun WebtoonReaderView(
         val latestSlices by rememberUpdatedState(slices)
         val latestSidePaddingPx by rememberUpdatedState(sidePaddingPx)
         val latestStripWidthPx by rememberUpdatedState(stripWidthPx)
+        val latestPageGapPx by rememberUpdatedState(pageGapPx)
+        val latestPageDimensionsByPage by rememberUpdatedState(pageDimensionsByPage)
         val latestPreferredMagnification by rememberUpdatedState(preferredMagnification)
+        val latestReadingDirection by rememberUpdatedState(readingDirection)
+        val latestSafeTopPx by rememberUpdatedState(safeTopPx)
+        val latestSafeBottomPx by rememberUpdatedState(safeBottomPx)
 
         fun findTappedBubbleAt(tapOffset: Offset): Pair<Int, Int>? {
             if (!latestBubbleZoomEnabled) return null
             val contentX = ((tapOffset.x - viewportW * 0.5f) - panX) / zoomScale + viewportW * 0.5f
-            val contentY = (tapOffset.y - viewportH * 0.5f) / zoomScale + viewportH * 0.5f
+            val contentY = ((tapOffset.y - viewportH * 0.5f) - panY) / zoomScale + viewportH * 0.5f
             val localXInStrip = contentX - latestSidePaddingPx
             if (localXInStrip !in 0f..latestStripWidthPx) return null
             val info = listState.layoutInfo
@@ -299,11 +361,24 @@ fun WebtoonReaderView(
             }
             val hitSlice = hitItem?.let { latestSlices.getOrNull(it.index) }
             if (hitItem != null && hitSlice != null && hitItem.size > 0) {
+                val gapPx = sliceGapAfterPx(hitItem.index, latestSlices, latestPageGapPx)
+                val imageHeightPx = (hitItem.size.toFloat() - gapPx).coerceAtLeast(1f)
+                val localYInItem = viewportOffsetY - hitItem.offset
+                if (localYInItem > imageHeightPx) return null
                 val normX = (localXInStrip / latestStripWidthPx).coerceIn(0f, 1f)
-                val localYFrac = ((viewportOffsetY - hitItem.offset) / hitItem.size.toFloat()).coerceIn(0f, 1f)
+                val localYFrac = (localYInItem / imageHeightPx).coerceIn(0f, 1f)
                 val normY = hitSlice.normTop + (hitSlice.normBottom - hitSlice.normTop) * localYFrac
+                val sliceNormSpan = (hitSlice.normBottom - hitSlice.normTop).coerceAtLeast(0.001f)
+                val estimatedPageHeightPx = (imageHeightPx / sliceNormSpan).coerceAtLeast(1f)
                 val pageBubbles = latestBubblesByPage[hitSlice.pageIndex] ?: emptyList()
-                val tappedBubbleIdx = WebtoonStripPlanner.findTappedBubble(pageBubbles, normX, normY)
+                val tappedBubbleIdx = WebtoonStripPlanner.findTappedBubble(
+                    bubbles = pageBubbles,
+                    tapNormX = normX,
+                    tapNormY = normY,
+                    hitSlopNormX = (bubbleHitSlopPx / latestStripWidthPx).coerceIn(0f, 0.25f),
+                    hitSlopNormY = (bubbleHitSlopPx / estimatedPageHeightPx).coerceIn(0f, 0.25f),
+                    pageAspectRatio = (latestStripWidthPx / estimatedPageHeightPx).coerceIn(0.05f, 20f),
+                )
                 if (tappedBubbleIdx != null) {
                     return hitSlice.pageIndex to tappedBubbleIdx
                 }
@@ -324,6 +399,9 @@ fun WebtoonReaderView(
                     viewportH = viewportH,
                     zoomScale = zoomScale,
                     panX = panX,
+                    panY = panY,
+                    pageGapPx = latestPageGapPx,
+                    pageDimensions = latestPageDimensionsByPage[currentActive.pageIndex],
                 )
                 val overlayBounds = computeBubbleZoomOverlayBounds(
                     origLeft = bubbleOrigin.left,
@@ -333,6 +411,8 @@ fun WebtoonReaderView(
                     viewportWidth = viewportW,
                     viewportHeight = viewportH,
                     preferredMagnification = latestPreferredMagnification,
+                    safeTopPx = latestSafeTopPx,
+                    safeBottomPx = latestSafeBottomPx,
                 )
                 val tappedInsideOverlay =
                     tapOffset.x in overlayBounds.left..(overlayBounds.left + overlayBounds.width) &&
@@ -352,10 +432,11 @@ fun WebtoonReaderView(
                     }
                     return
                 }
+                val isRtl = latestReadingDirection == ReadingDirection.RTL
                 val xFrac = tapOffset.x / viewportW
                 when {
-                    xFrac < 0.35f -> onStepBubble(false)
-                    xFrac > 0.65f -> onStepBubble(true)
+                    xFrac < 0.35f -> onStepBubble(isRtl)
+                    xFrac > 0.65f -> onStepBubble(!isRtl)
                     else -> onDismissBubble()
                 }
                 return
@@ -371,11 +452,11 @@ fun WebtoonReaderView(
                 WebtoonTapAction.SCROLL_UP -> {
                     onHideHud()
                     coroutineScope.launch {
-                        isProgrammaticScroll = true
+                        programmaticScrollCount++
                         try {
                             listState.animateScrollBy(-0.75f * viewportH)
                         } finally {
-                            isProgrammaticScroll = false
+                            programmaticScrollCount = (programmaticScrollCount - 1).coerceAtLeast(0)
                         }
                     }
                 }
@@ -383,11 +464,11 @@ fun WebtoonReaderView(
                 WebtoonTapAction.SCROLL_DOWN -> {
                     onHideHud()
                     coroutineScope.launch {
-                        isProgrammaticScroll = true
+                        programmaticScrollCount++
                         try {
                             listState.animateScrollBy(0.75f * viewportH)
                         } finally {
-                            isProgrammaticScroll = false
+                            programmaticScrollCount = (programmaticScrollCount - 1).coerceAtLeast(0)
                         }
                     }
                 }
@@ -398,7 +479,6 @@ fun WebtoonReaderView(
             }
         }
 
-        var pendingSingleTapJob by remember { mutableStateOf<Job?>(null) }
         var lastTapTimeMs by remember { mutableLongStateOf(0L) }
         var lastTapOffset by remember { mutableStateOf(Offset.Zero) }
 
@@ -415,6 +495,9 @@ fun WebtoonReaderView(
                         val downPos = down.position
                         var movedPastSlop = false
                         var hadMultiTouch = false
+                        var wasMultiTouch = false
+                        var lastSinglePointerId: PointerId? = down.id
+                        var lastSinglePointerPos = downPos
                         var pinchPastSlop = false
                         var zoomChangeAccum = 1f
                         var childConsumedTap = false
@@ -432,6 +515,8 @@ fun WebtoonReaderView(
 
                             if (pressed.size >= 2) {
                                 hadMultiTouch = true
+                                wasMultiTouch = true
+                                lastSinglePointerId = null
                                 pendingSingleTapJob?.cancel()
                                 zoomAnimJob?.cancel()
                                 onHideHud()
@@ -448,15 +533,32 @@ fun WebtoonReaderView(
                                     }
                                 }
                                 if (pinchPastSlop) {
-                                    val newScale = (zoomScale * zoomChange).coerceIn(1f, MAX_WEBTOON_ZOOM)
+                                    val oldScale = zoomScale
+                                    val newScale = (oldScale * zoomChange).coerceIn(1f, MAX_WEBTOON_ZOOM)
+                                    val effectiveZoom = newScale / oldScale
+                                    val centroid = event.calculateCentroid(useCurrent = true)
+                                    val oldPanY = panY
                                     zoomScale = newScale
+                                    val centroidPanX = (centroid.x - viewportW * 0.5f) * (1f - effectiveZoom) +
+                                        (panX + panChange.x) * effectiveZoom
                                     panX = WebtoonStripPlanner.clampWebtoonPanX(
-                                        panX = panX + panChange.x,
+                                        panX = centroidPanX,
                                         viewportWidth = viewportW,
                                         zoomScale = newScale,
                                     )
-                                    if (abs(panChange.y) > 0.25f) {
-                                        listState.dispatchRawDelta(-panChange.y / newScale)
+                                    if (newScale <= 1.001f) {
+                                        panY = 0f
+                                    } else {
+                                        val desiredDeltaY = (centroid.y - viewportH * 0.5f) * (1f - effectiveZoom) +
+                                            panChange.y * effectiveZoom +
+                                            oldPanY * (effectiveZoom - 1f)
+                                        panY = WebtoonStripPlanner.clampWebtoonPanY(
+                                            panY = oldPanY,
+                                            viewportHeight = viewportH,
+                                            zoomScale = newScale,
+                                        )
+                                        val remainingDeltaY = desiredDeltaY - (panY - oldPanY)
+                                        applyZoomedVerticalDelta(remainingDeltaY, newScale)
                                     }
                                     event.changes.forEach { change ->
                                         if (change.positionChanged()) {
@@ -466,23 +568,32 @@ fun WebtoonReaderView(
                                 }
                             } else {
                                 val change = pressed.first()
-                                if ((change.position - downPos).getDistance() > touchSlop) {
-                                    movedPastSlop = true
-                                }
-                                if (zoomScale > 1.01f && movedPastSlop && !hadMultiTouch) {
-                                    val delta = change.position - change.previousPosition
-                                    if (delta != Offset.Zero) {
-                                        onHideHud()
-                                        onDismissBubble()
-                                        panX = WebtoonStripPlanner.clampWebtoonPanX(
-                                            panX = panX + delta.x,
-                                            viewportWidth = viewportW,
-                                            zoomScale = zoomScale,
-                                        )
-                                        if (abs(delta.y) > 0.25f) {
-                                            listState.dispatchRawDelta(-delta.y / zoomScale)
-                                        }
+                                if (wasMultiTouch || lastSinglePointerId != change.id) {
+                                    wasMultiTouch = false
+                                    lastSinglePointerId = change.id
+                                    lastSinglePointerPos = change.position
+                                    if (zoomScale > 1.01f && change.positionChanged()) {
                                         change.consume()
+                                    }
+                                } else {
+                                    val delta = change.position - lastSinglePointerPos
+                                    lastSinglePointerPos = change.position
+                                    if (!hadMultiTouch && (change.position - downPos).getDistance() > touchSlop) {
+                                        movedPastSlop = true
+                                        pendingSingleTapJob?.cancel()
+                                    }
+                                    if (zoomScale > 1.01f && (movedPastSlop || hadMultiTouch)) {
+                                        if (delta != Offset.Zero) {
+                                            onHideHud()
+                                            onDismissBubble()
+                                            panX = WebtoonStripPlanner.clampWebtoonPanX(
+                                                panX = panX + delta.x,
+                                                viewportWidth = viewportW,
+                                                zoomScale = zoomScale,
+                                            )
+                                            applyZoomedVerticalDelta(delta.y, zoomScale)
+                                            change.consume()
+                                        }
                                     }
                                 }
                             }
@@ -498,7 +609,7 @@ fun WebtoonReaderView(
                                 pendingSingleTapJob?.cancel()
                                 lastTapTimeMs = 0L
                                 if (zoomScale > 1.05f) {
-                                    animateZoomTo(1f, 0f)
+                                    animateZoomTo(1f, 0f, 0f)
                                 } else {
                                     val targetZoom = DOUBLE_TAP_WEBTOON_ZOOM
                                     val targetPanX = WebtoonStripPlanner.computeDoubleTapPanX(
@@ -506,19 +617,23 @@ fun WebtoonReaderView(
                                         viewportWidth = viewportW,
                                         targetZoom = targetZoom,
                                     )
-                                    animateZoomTo(targetZoom, targetPanX)
+                                    val targetPanY = WebtoonStripPlanner.computeDoubleTapPanY(
+                                        tapY = downPos.y,
+                                        viewportHeight = viewportH,
+                                        targetZoom = targetZoom,
+                                    )
+                                    animateZoomTo(targetZoom, targetPanX, targetPanY)
                                 }
+                            } else if (latestActiveBubble != null) {
+                                lastTapTimeMs = 0L
+                                handleSingleTap(downPos)
                             } else {
                                 lastTapTimeMs = now
                                 lastTapOffset = downPos
-                                if (latestActiveBubble != null) {
+                                pendingSingleTapJob?.cancel()
+                                pendingSingleTapJob = coroutineScope.launch {
+                                    delay(doubleTapTimeout)
                                     handleSingleTap(downPos)
-                                } else {
-                                    pendingSingleTapJob?.cancel()
-                                    pendingSingleTapJob = coroutineScope.launch {
-                                        delay(doubleTapTimeout)
-                                        handleSingleTap(downPos)
-                                    }
                                 }
                             }
                         }
@@ -536,6 +651,7 @@ fun WebtoonReaderView(
                         scaleX = zoomScale
                         scaleY = zoomScale
                         translationX = panX
+                        translationY = panY
                     },
             ) {
                 itemsIndexed(
@@ -610,8 +726,11 @@ fun WebtoonReaderView(
                         listState,
                         zoomScale,
                         panX,
+                        panY,
                         sidePaddingPx,
                         stripWidthPx,
+                        pageGapPx,
+                        pageDimensionsByPage,
                     ) {
                         derivedStateOf {
                             computeWebtoonBubbleOriginRect(
@@ -624,6 +743,9 @@ fun WebtoonReaderView(
                                 viewportH = viewportH,
                                 zoomScale = zoomScale,
                                 panX = panX,
+                                panY = panY,
+                                pageGapPx = pageGapPx,
+                                pageDimensions = pageDimensionsByPage[activeBubble.pageIndex],
                             )
                         }
                     }
@@ -639,11 +761,24 @@ fun WebtoonReaderView(
                         preferredMagnification = preferredMagnification,
                         getCachedCutout = getCachedCutout,
                         extractCutout = extractCutout,
+                        safeTopPx = safeTopPx,
+                        safeBottomPx = safeBottomPx,
                     )
                 }
             }
         }
     }
+}
+
+private fun sliceGapAfterPx(
+    sliceIndexInList: Int,
+    slices: List<WebtoonSlice>,
+    pageGapPx: Float,
+): Float {
+    if (pageGapPx <= 0f) return 0f
+    val slice = slices.getOrNull(sliceIndexInList) ?: return 0f
+    val nextSlice = slices.getOrNull(sliceIndexInList + 1) ?: return 0f
+    return if (nextSlice.pageIndex != slice.pageIndex) pageGapPx else 0f
 }
 
 private fun computeWebtoonBubbleOriginRect(
@@ -656,6 +791,9 @@ private fun computeWebtoonBubbleOriginRect(
     viewportH: Float,
     zoomScale: Float,
     panX: Float,
+    panY: Float,
+    pageGapPx: Float,
+    pageDimensions: PageDimensions?,
 ): ScreenRect {
     val info = listState.layoutInfo
     val pageItems = info.visibleItemsInfo.mapNotNull { item ->
@@ -663,8 +801,23 @@ private fun computeWebtoonBubbleOriginRect(
         if (slice.pageIndex == bubble.pageIndex) item to slice else null
     }
     if (pageItems.isEmpty()) {
-        val estW = ((bubble.normRight - bubble.normLeft) * stripWidthPx).coerceIn(48f, viewportW * 0.6f)
-        val estH = (estW * 0.75f).coerceIn(48f, viewportH * 0.4f)
+        val pageSlice = slices.firstOrNull { it.pageIndex == bubble.pageIndex }
+        val pageAspectWOverH = when {
+            pageDimensions != null && pageDimensions.width > 0 && pageDimensions.height > 0 ->
+                pageDimensions.width.toFloat() / pageDimensions.height.toFloat()
+            pageSlice != null && pageSlice.srcWidth > 0 && pageSlice.srcHeight > 0 ->
+                pageSlice.srcWidth.toFloat() / pageSlice.srcHeight.toFloat()
+            else -> WebtoonStripPlanner.DEFAULT_FALLBACK_ASPECT_RATIO
+        }.coerceIn(0.05f, 20f)
+        val estPageH = stripWidthPx / pageAspectWOverH
+        val rawW = ((bubble.normRight - bubble.normLeft) * stripWidthPx).coerceAtLeast(1f)
+        val rawH = ((bubble.normBottom - bubble.normTop) * estPageH).coerceAtLeast(1f)
+        val minDim = minOf(rawW, rawH)
+        val minScale = if (minDim < 24f) 24f / minDim else 1f
+        val maxScale = minOf((viewportW * 0.6f) / rawW, (viewportH * 0.4f) / rawH)
+        val scale = if (maxScale < 1f) maxScale else minScale.coerceAtMost(maxScale)
+        val estW = (rawW * scale).coerceAtLeast(1f)
+        val estH = (rawH * scale).coerceAtLeast(1f)
         return ScreenRect(
             left = (viewportW - estW) * 0.5f,
             top = (viewportH - estH) * 0.45f,
@@ -673,18 +826,26 @@ private fun computeWebtoonBubbleOriginRect(
         )
     }
     val (firstItem, firstSlice) = pageItems.first()
+    val gapPx = sliceGapAfterPx(firstItem.index, slices, pageGapPx)
+    val imageHeightPx = (firstItem.size.toFloat() - gapPx).coerceAtLeast(1f)
     val sliceNormSpan = (firstSlice.normBottom - firstSlice.normTop).coerceAtLeast(0.001f)
-    val estimatedPageHeightPx = firstItem.size.toFloat() / sliceNormSpan
+    val estimatedPageHeightPx = imageHeightPx / sliceNormSpan
     val estimatedPageTopInViewport =
         (firstItem.offset - info.viewportStartOffset) - firstSlice.normTop * estimatedPageHeightPx
 
-    val unzoomedLeft = sidePaddingPx + bubble.normLeft * stripWidthPx
-    val unzoomedTop = estimatedPageTopInViewport + bubble.normTop * estimatedPageHeightPx
-    val unzoomedW = ((bubble.normRight - bubble.normLeft) * stripWidthPx).coerceAtLeast(24f)
-    val unzoomedH = ((bubble.normBottom - bubble.normTop) * estimatedPageHeightPx).coerceAtLeast(24f)
+    val rawW = ((bubble.normRight - bubble.normLeft) * stripWidthPx).coerceAtLeast(1f)
+    val rawH = ((bubble.normBottom - bubble.normTop) * estimatedPageHeightPx).coerceAtLeast(1f)
+    val minDim = minOf(rawW, rawH)
+    val uniformScale = if (minDim < 24f) 24f / minDim else 1f
+    val unzoomedW = rawW * uniformScale
+    val unzoomedH = rawH * uniformScale
+    val rawCx = sidePaddingPx + (bubble.normLeft + bubble.normRight) * 0.5f * stripWidthPx
+    val rawCy = estimatedPageTopInViewport + (bubble.normTop + bubble.normBottom) * 0.5f * estimatedPageHeightPx
+    val unzoomedLeft = rawCx - unzoomedW * 0.5f
+    val unzoomedTop = rawCy - unzoomedH * 0.5f
 
     val screenLeft = (unzoomedLeft - viewportW * 0.5f) * zoomScale + viewportW * 0.5f + panX
-    val screenTop = (unzoomedTop - viewportH * 0.5f) * zoomScale + viewportH * 0.5f
+    val screenTop = (unzoomedTop - viewportH * 0.5f) * zoomScale + viewportH * 0.5f + panY
     return ScreenRect(
         left = screenLeft,
         top = screenTop,

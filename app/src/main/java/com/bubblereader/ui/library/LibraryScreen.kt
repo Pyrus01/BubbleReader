@@ -13,6 +13,8 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.calculateEndPadding
+import androidx.compose.foundation.layout.calculateStartPadding
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -24,7 +26,7 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -37,6 +39,7 @@ import androidx.compose.material.icons.rounded.AutoStories
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.CollectionsBookmark
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.RadioButtonUnchecked
@@ -80,6 +83,8 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.listSaver
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -88,6 +93,7 @@ import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.ColorMatrix
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
@@ -110,6 +116,11 @@ import com.bubblereader.worker.ComicQueuePlanner
 import com.bubblereader.worker.QueueSummary
 import java.io.File
 import java.util.Locale
+
+private val StringSetSaver = listSaver<Set<String>, String>(
+    save = { it.toList() },
+    restore = { it.toSet() }
+)
 
 private val CompletedCoverColorFilter: ColorFilter = ColorFilter.colorMatrix(
     ColorMatrix().apply {
@@ -141,15 +152,16 @@ fun LibraryScreen(
     val modelUiState by viewModel.modelUiState.collectAsStateWithLifecycle()
     val pendingImports by viewModel.pendingImports.collectAsStateWithLifecycle()
     val importProgress by viewModel.importProgress.collectAsStateWithLifecycle()
-    val userMessage by viewModel.userMessage.collectAsStateWithLifecycle()
 
-    var showModelManager by remember { mutableStateOf(false) }
-    var selectedFilter by remember { mutableStateOf(LibraryFilter.ALL) }
-    var expandedRunKeys by remember { mutableStateOf<Set<String>>(emptySet()) }
-    var selectedComicIdForDetail by remember { mutableStateOf<Long?>(null) }
-    var selectedComicForSheet by remember { mutableStateOf<ComicEntity?>(null) }
-    var selectedRunForSheet by remember { mutableStateOf<LibraryShelfEntry.Run?>(null) }
-    var comicPendingDelete by remember { mutableStateOf<ComicEntity?>(null) }
+    var showModelManager by rememberSaveable { mutableStateOf(false) }
+    var selectedFilter by rememberSaveable { mutableStateOf(LibraryFilter.ALL) }
+    var expandedRunKeys by rememberSaveable(stateSaver = StringSetSaver) {
+        mutableStateOf(emptySet())
+    }
+    var selectedComicIdForDetail by rememberSaveable { mutableStateOf<Long?>(null) }
+    var selectedComicIdForSheet by rememberSaveable { mutableStateOf<Long?>(null) }
+    var selectedRunKeyForSheet by rememberSaveable { mutableStateOf<String?>(null) }
+    var comicIdPendingDelete by rememberSaveable { mutableStateOf<Long?>(null) }
 
     val snackbarHostState = remember { SnackbarHostState() }
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
@@ -182,21 +194,39 @@ fun LibraryScreen(
         ComicRunGrouper.pickContinueReading(shelfEntries)
     }
 
-    val selectedDetailComic = remember(comics, shelfEntries, selectedComicIdForDetail) {
-        comics.firstOrNull { it.id == selectedComicIdForDetail }
+    val selectedDetailComic = remember(filteredComics, shelfEntries, selectedComicIdForDetail) {
+        filteredComics.firstOrNull { it.id == selectedComicIdForDetail }
             ?: when (val entry = shelfEntries.firstOrNull()) {
                 null -> null
                 is LibraryShelfEntry.Single -> entry.comic
                 is LibraryShelfEntry.Run -> entry.nextUnreadIssue?.comic ?: entry.coverComic
             }
-            ?: comics.firstOrNull()
     }
 
-    LaunchedEffect(userMessage) {
-        val message = userMessage
-        if (message != null) {
+    val selectedComicForSheet = remember(comics, selectedComicIdForSheet) {
+        selectedComicIdForSheet?.let { id -> comics.firstOrNull { it.id == id } }
+    }
+
+    val selectedRunForSheet = remember(shelfEntries, selectedRunKeyForSheet) {
+        selectedRunKeyForSheet?.let { key ->
+            shelfEntries.filterIsInstance<LibraryShelfEntry.Run>().firstOrNull { it.runKey == key }
+        }
+    }
+
+    val comicPendingDelete = remember(comics, comicIdPendingDelete) {
+        comicIdPendingDelete?.let { id -> comics.firstOrNull { it.id == id } }
+    }
+
+    val isLibraryEmpty = comics.isEmpty()
+    LaunchedEffect(isLibraryEmpty) {
+        if (isLibraryEmpty) {
+            scrollBehavior.state.heightOffset = 0f
+        }
+    }
+
+    LaunchedEffect(viewModel) {
+        viewModel.userMessages.collect { message ->
             snackbarHostState.showSnackbar(message)
-            viewModel.consumeUserMessage()
         }
     }
 
@@ -260,26 +290,36 @@ fun LibraryScreen(
         },
         snackbarHost = { SnackbarHost(snackbarHostState) },
         floatingActionButton = {
-            MediumExtendedFloatingActionButton(
-                text = { Text("Import comics") },
-                icon = {
-                    Icon(
-                        imageVector = Icons.Rounded.Add,
-                        contentDescription = "Import comics"
-                    )
-                },
-                onClick = launchComicPicker,
-                expanded = fabExpanded,
-                containerColor = MaterialTheme.colorScheme.primaryContainer,
-                contentColor = MaterialTheme.colorScheme.onPrimaryContainer
-            )
+            if (comics.isNotEmpty()) {
+                MediumExtendedFloatingActionButton(
+                    text = { Text("Import comics") },
+                    icon = {
+                        Icon(
+                            imageVector = Icons.Rounded.Add,
+                            contentDescription = "Import comics"
+                        )
+                    },
+                    onClick = launchComicPicker,
+                    expanded = fabExpanded,
+                    containerColor = MaterialTheme.colorScheme.primaryContainer,
+                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer
+                )
+            }
         },
         containerColor = MaterialTheme.colorScheme.surface
     ) { innerPadding ->
+        val layoutDirection = LocalLayoutDirection.current
+        val bottomInset = innerPadding.calculateBottomPadding()
+        val scrollableBottomPadding = bottomInset + 104.dp
+
         BoxWithConstraints(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(innerPadding)
+                .padding(
+                    start = innerPadding.calculateStartPadding(layoutDirection),
+                    top = innerPadding.calculateTopPadding(),
+                    end = innerPadding.calculateEndPadding(layoutDirection)
+                )
         ) {
             val isExpanded = maxWidth >= 840.dp
             val isMedium = maxWidth >= 600.dp
@@ -293,6 +333,7 @@ fun LibraryScreen(
             if (comics.isEmpty()) {
                 EmptyLibraryPlaceholder(
                     onImportClick = launchComicPicker,
+                    bottomInset = bottomInset,
                     modifier = Modifier.fillMaxSize()
                 )
             } else if (isExpanded) {
@@ -321,14 +362,15 @@ fun LibraryScreen(
                         onSelectFilter = { selectedFilter = it },
                         columns = gridColumns,
                         sideMargin = 0.dp,
+                        bottomContentPadding = scrollableBottomPadding,
                         gridState = gridState,
                         selectedComicId = selectedDetailComic?.id,
                         onComicClick = { comic -> selectedComicIdForDetail = comic.id },
                         onToggleRunExpanded = toggleRunExpanded,
-                        onRunLongClick = { run -> selectedRunForSheet = run },
+                        onRunLongClick = { run -> selectedRunKeyForSheet = run.runKey },
                         onToggleCompleted = { comic -> viewModel.toggleComicCompleted(comic) },
                         onHeroReadClick = { comic -> onOpenComic(comic.id) },
-                        onComicLongClick = { comic -> selectedComicForSheet = comic },
+                        onComicLongClick = { comic -> selectedComicIdForSheet = comic.id },
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxHeight()
@@ -337,16 +379,17 @@ fun LibraryScreen(
                     ExpandedComicDetailPane(
                         comic = selectedDetailComic,
                         queuePosition = selectedDetailComic?.let { queuePositions[it.id] },
+                        bottomContentPadding = scrollableBottomPadding,
                         onRead = { comic -> onOpenComic(comic.id) },
                         onToggleCompleted = { comic -> viewModel.toggleComicCompleted(comic) },
                         onToggleReadingMode = { comic -> viewModel.toggleReadingMode(comic) },
                         onToggleDirection = { comic -> viewModel.toggleReadingDirection(comic) },
                         onReindex = { comic -> viewModel.reindexComic(comic.id) },
-                        onDelete = { comic -> comicPendingDelete = comic },
+                        onDelete = { comic -> comicIdPendingDelete = comic.id },
                         modifier = Modifier
                             .width(360.dp)
                             .fillMaxHeight()
-                            .padding(top = Spacing.m, bottom = Spacing.xl)
+                            .padding(top = Spacing.m)
                     )
                 }
             } else {
@@ -360,6 +403,7 @@ fun LibraryScreen(
                     onSelectFilter = { selectedFilter = it },
                     columns = gridColumns,
                     sideMargin = sideMargin,
+                    bottomContentPadding = scrollableBottomPadding,
                     gridState = gridState,
                     selectedComicId = null,
                     onComicClick = { comic ->
@@ -386,10 +430,10 @@ fun LibraryScreen(
                             expandedRunKeys + runKey
                         }
                     },
-                    onRunLongClick = { run -> selectedRunForSheet = run },
+                    onRunLongClick = { run -> selectedRunKeyForSheet = run.runKey },
                     onToggleCompleted = { comic -> viewModel.toggleComicCompleted(comic) },
                     onHeroReadClick = { comic -> onOpenComic(comic.id) },
-                    onComicLongClick = { comic -> selectedComicForSheet = comic },
+                    onComicLongClick = { comic -> selectedComicIdForSheet = comic.id },
                     modifier = Modifier.fillMaxSize()
                 )
             }
@@ -423,12 +467,13 @@ fun LibraryScreen(
 
     selectedComicForSheet?.let { comic ->
         ModalBottomSheet(
-            onDismissRequest = { selectedComicForSheet = null },
+            onDismissRequest = { selectedComicIdForSheet = null },
             containerColor = MaterialTheme.colorScheme.surfaceContainerLow
         ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
                     .padding(horizontal = Spacing.l)
                     .padding(bottom = Spacing.xxl),
                 verticalArrangement = Arrangement.spacedBy(ListItemDefaults.SegmentedGap)
@@ -450,7 +495,7 @@ fun LibraryScreen(
                 SegmentedListItem(
                     onClick = {
                         viewModel.toggleComicCompleted(comic)
-                        selectedComicForSheet = null
+                        selectedComicIdForSheet = null
                     },
                     shapes = ListItemDefaults.segmentedShapes(index = 0, count = 5),
                     colors = ListItemDefaults.segmentedColors(
@@ -484,7 +529,7 @@ fun LibraryScreen(
                 SegmentedListItem(
                     onClick = {
                         viewModel.toggleReadingMode(comic)
-                        selectedComicForSheet = null
+                        selectedComicIdForSheet = null
                     },
                     shapes = ListItemDefaults.segmentedShapes(index = 1, count = 5),
                     colors = ListItemDefaults.segmentedColors(
@@ -513,7 +558,7 @@ fun LibraryScreen(
                 SegmentedListItem(
                     onClick = {
                         viewModel.toggleReadingDirection(comic)
-                        selectedComicForSheet = null
+                        selectedComicIdForSheet = null
                     },
                     shapes = ListItemDefaults.segmentedShapes(index = 2, count = 5),
                     colors = ListItemDefaults.segmentedColors(
@@ -533,7 +578,7 @@ fun LibraryScreen(
                 SegmentedListItem(
                     onClick = {
                         viewModel.reindexComic(comic.id)
-                        selectedComicForSheet = null
+                        selectedComicIdForSheet = null
                     },
                     shapes = ListItemDefaults.segmentedShapes(index = 3, count = 5),
                     colors = ListItemDefaults.segmentedColors(
@@ -552,8 +597,8 @@ fun LibraryScreen(
 
                 SegmentedListItem(
                     onClick = {
-                        comicPendingDelete = comic
-                        selectedComicForSheet = null
+                        comicIdPendingDelete = comic.id
+                        selectedComicIdForSheet = null
                     },
                     shapes = ListItemDefaults.segmentedShapes(index = 4, count = 5),
                     colors = ListItemDefaults.segmentedColors(
@@ -578,12 +623,13 @@ fun LibraryScreen(
     selectedRunForSheet?.let { run ->
         val isRunExpanded = run.runKey in expandedRunKeys
         ModalBottomSheet(
-            onDismissRequest = { selectedRunForSheet = null },
+            onDismissRequest = { selectedRunKeyForSheet = null },
             containerColor = MaterialTheme.colorScheme.surfaceContainerLow
         ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
                     .padding(horizontal = Spacing.l)
                     .padding(bottom = Spacing.xxl),
                 verticalArrangement = Arrangement.spacedBy(ListItemDefaults.SegmentedGap)
@@ -603,7 +649,7 @@ fun LibraryScreen(
                         } else {
                             expandedRunKeys + run.runKey
                         }
-                        selectedRunForSheet = null
+                        selectedRunKeyForSheet = null
                     },
                     shapes = ListItemDefaults.segmentedShapes(index = 0, count = 2),
                     colors = ListItemDefaults.segmentedColors(
@@ -634,7 +680,7 @@ fun LibraryScreen(
                             comics = run.issues.map { it.comic },
                             isCompleted = markAllCompleted
                         )
-                        selectedRunForSheet = null
+                        selectedRunKeyForSheet = null
                     },
                     shapes = ListItemDefaults.segmentedShapes(index = 1, count = 2),
                     colors = ListItemDefaults.segmentedColors(
@@ -674,12 +720,12 @@ fun LibraryScreen(
 
     comicPendingDelete?.let { comic ->
         AlertDialog(
-            onDismissRequest = { comicPendingDelete = null },
+            onDismissRequest = { comicIdPendingDelete = null },
             confirmButton = {
                 Button(
                     onClick = {
                         viewModel.deleteComic(comic)
-                        comicPendingDelete = null
+                        comicIdPendingDelete = null
                     },
                     shapes = ButtonDefaults.shapes(),
                     colors = ButtonDefaults.buttonColors(
@@ -692,7 +738,7 @@ fun LibraryScreen(
             },
             dismissButton = {
                 TextButton(
-                    onClick = { comicPendingDelete = null },
+                    onClick = { comicIdPendingDelete = null },
                     shapes = ButtonDefaults.shapes()
                 ) {
                     Text("Cancel")
@@ -718,6 +764,7 @@ private fun ComicShelfGrid(
     onSelectFilter: (LibraryFilter) -> Unit,
     columns: Int,
     sideMargin: Dp,
+    bottomContentPadding: Dp,
     gridState: LazyGridState,
     selectedComicId: Long?,
     onComicClick: (ComicEntity) -> Unit,
@@ -736,7 +783,7 @@ private fun ComicShelfGrid(
             start = sideMargin,
             top = Spacing.m,
             end = sideMargin,
-            bottom = 104.dp
+            bottom = bottomContentPadding
         ),
         verticalArrangement = Arrangement.spacedBy(Spacing.l),
         horizontalArrangement = Arrangement.spacedBy(Spacing.l)
@@ -744,7 +791,8 @@ private fun ComicShelfGrid(
         if (heroComic != null && selectedComicId == null) {
             item(
                 key = "hero_continue_reading",
-                span = { GridItemSpan(maxLineSpan) }
+                span = { GridItemSpan(maxLineSpan) },
+                contentType = "hero"
             ) {
                 ContinueReadingHeroCard(
                     comic = heroComic,
@@ -756,7 +804,8 @@ private fun ComicShelfGrid(
         if (queueSummary != null) {
             item(
                 key = "sequential_queue_banner",
-                span = { GridItemSpan(maxLineSpan) }
+                span = { GridItemSpan(maxLineSpan) },
+                contentType = "queue_banner"
             ) {
                 SequentialQueueStatusBanner(queueSummary = queueSummary)
             }
@@ -764,7 +813,8 @@ private fun ComicShelfGrid(
 
         item(
             key = "library_filter_group",
-            span = { GridItemSpan(maxLineSpan) }
+            span = { GridItemSpan(maxLineSpan) },
+            contentType = "filter_group"
         ) {
             LibraryFilterGroup(
                 selected = selectedFilter,
@@ -775,7 +825,8 @@ private fun ComicShelfGrid(
         if (entries.isEmpty()) {
             item(
                 key = "filter_empty",
-                span = { GridItemSpan(maxLineSpan) }
+                span = { GridItemSpan(maxLineSpan) },
+                contentType = "filter_empty"
             ) {
                 Surface(
                     modifier = Modifier.fillMaxWidth(),
@@ -792,50 +843,82 @@ private fun ComicShelfGrid(
                 }
             }
         } else {
-            items(
-                items = entries,
-                key = { it.stableKey },
-                span = { entry ->
-                    if (entry is LibraryShelfEntry.Run && entry.runKey in expandedRunKeys) {
-                        GridItemSpan(maxLineSpan)
-                    } else {
-                        GridItemSpan(1)
-                    }
-                }
-            ) { entry ->
-                val spatialSpec = MaterialTheme.motionScheme.defaultSpatialSpec<IntOffset>()
+            entries.forEach { entry ->
                 when (entry) {
                     is LibraryShelfEntry.Single -> {
-                        ComicLibraryCard(
-                            comic = entry.comic,
-                            queuePosition = queuePositions[entry.comic.id],
-                            selected = selectedComicId == entry.comic.id,
-                            onClick = { onComicClick(entry.comic) },
-                            onLongClick = { onComicLongClick(entry.comic) },
-                            modifier = Modifier.animateItem(placementSpec = spatialSpec)
-                        )
+                        item(
+                            key = entry.stableKey,
+                            span = { GridItemSpan(1) },
+                            contentType = "comic_card"
+                        ) {
+                            val spatialSpec = MaterialTheme.motionScheme.defaultSpatialSpec<IntOffset>()
+                            ComicLibraryCard(
+                                comic = entry.comic,
+                                queuePosition = queuePositions[entry.comic.id],
+                                selected = selectedComicId == entry.comic.id,
+                                onClick = { onComicClick(entry.comic) },
+                                onLongClick = { onComicLongClick(entry.comic) },
+                                modifier = Modifier.animateItem(placementSpec = spatialSpec)
+                            )
+                        }
                     }
 
                     is LibraryShelfEntry.Run -> {
                         if (entry.runKey in expandedRunKeys) {
-                            ExpandedComicRunPanel(
-                                run = entry,
-                                queuePositions = queuePositions,
-                                selectedComicId = selectedComicId,
-                                onCollapse = { onToggleRunExpanded(entry.runKey) },
-                                onRunLongClick = { onRunLongClick(entry) },
-                                onIssueClick = onComicClick,
-                                onIssueLongClick = onComicLongClick,
-                                onToggleIssueCompleted = onToggleCompleted,
-                                modifier = Modifier.animateItem(placementSpec = spatialSpec)
-                            )
+                            item(
+                                key = "${entry.stableKey}_header",
+                                span = { GridItemSpan(maxLineSpan) },
+                                contentType = "expanded_run_header"
+                            ) {
+                                val spatialSpec = MaterialTheme.motionScheme.defaultSpatialSpec<IntOffset>()
+                                ExpandedComicRunHeader(
+                                    run = entry,
+                                    onCollapse = { onToggleRunExpanded(entry.runKey) },
+                                    onRunLongClick = { onRunLongClick(entry) },
+                                    modifier = Modifier.animateItem(placementSpec = spatialSpec)
+                                )
+                            }
+
+                            itemsIndexed(
+                                items = entry.issues,
+                                key = { _, issue -> "${entry.stableKey}_issue_${issue.comic.id}" },
+                                span = { _, _ -> GridItemSpan(maxLineSpan) },
+                                contentType = { _, _ -> "expanded_run_issue" }
+                            ) { index, issue ->
+                                val spatialSpec = MaterialTheme.motionScheme.defaultSpatialSpec<IntOffset>()
+                                val topCorner = if (index == 0) 16.dp else 8.dp
+                                val bottomCorner = if (index == entry.issues.lastIndex) 16.dp else 8.dp
+                                val itemShape = RoundedCornerShape(
+                                    topStart = topCorner,
+                                    topEnd = topCorner,
+                                    bottomEnd = bottomCorner,
+                                    bottomStart = bottomCorner
+                                )
+                                RunIssueRow(
+                                    issue = issue,
+                                    shape = itemShape,
+                                    queuePosition = queuePositions[issue.comic.id],
+                                    selected = selectedComicId == issue.comic.id,
+                                    onClick = { onComicClick(issue.comic) },
+                                    onLongClick = { onComicLongClick(issue.comic) },
+                                    onToggleCompleted = { onToggleCompleted(issue.comic) },
+                                    modifier = Modifier.animateItem(placementSpec = spatialSpec)
+                                )
+                            }
                         } else {
-                            ComicRunCard(
-                                run = entry,
-                                onClick = { onToggleRunExpanded(entry.runKey) },
-                                onLongClick = { onRunLongClick(entry) },
-                                modifier = Modifier.animateItem(placementSpec = spatialSpec)
-                            )
+                            item(
+                                key = entry.stableKey,
+                                span = { GridItemSpan(1) },
+                                contentType = "run_card"
+                            ) {
+                                val spatialSpec = MaterialTheme.motionScheme.defaultSpatialSpec<IntOffset>()
+                                ComicRunCard(
+                                    run = entry,
+                                    onClick = { onToggleRunExpanded(entry.runKey) },
+                                    onLongClick = { onRunLongClick(entry) },
+                                    modifier = Modifier.animateItem(placementSpec = spatialSpec)
+                                )
+                            }
                         }
                     }
                 }
@@ -901,39 +984,19 @@ private fun ComicRunCard(
                         grayscale = run.isFullyCompleted
                     )
 
-                    Surface(
+                    Row(
                         modifier = Modifier
+                            .fillMaxWidth()
                             .align(Alignment.TopStart)
                             .padding(Spacing.s),
-                        shape = MaterialTheme.shapes.small,
-                        color = MaterialTheme.colorScheme.inverseSurface,
-                        contentColor = MaterialTheme.colorScheme.inverseOnSurface
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = Spacing.s, vertical = 2.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(Spacing.xs)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.CollectionsBookmark,
-                                contentDescription = null,
-                                modifier = Modifier.size(12.dp)
-                            )
-                            Text(
-                                text = "${run.totalCount} issues",
-                                style = monoSmallStyle()
-                            )
-                        }
-                    }
-
-                    if (run.isFullyCompleted) {
                         Surface(
-                            modifier = Modifier
-                                .align(Alignment.TopEnd)
-                                .padding(Spacing.s),
+                            modifier = Modifier.weight(1f, fill = false),
                             shape = MaterialTheme.shapes.small,
-                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                            contentColor = MaterialTheme.colorScheme.onSurfaceVariant
+                            color = MaterialTheme.colorScheme.inverseSurface,
+                            contentColor = MaterialTheme.colorScheme.inverseOnSurface
                         ) {
                             Row(
                                 modifier = Modifier.padding(horizontal = Spacing.s, vertical = 2.dp),
@@ -941,30 +1004,61 @@ private fun ComicRunCard(
                                 horizontalArrangement = Arrangement.spacedBy(Spacing.xs)
                             ) {
                                 Icon(
-                                    imageVector = Icons.Rounded.CheckCircle,
-                                    contentDescription = "Completed",
-                                    modifier = Modifier.size(13.dp)
+                                    imageVector = Icons.Rounded.CollectionsBookmark,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(12.dp)
                                 )
                                 Text(
-                                    text = "Done",
-                                    style = MaterialTheme.typography.labelSmallEmphasized
+                                    text = "${run.totalCount} issues",
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    style = monoSmallStyle()
                                 )
                             }
                         }
-                    } else if (run.completedCount > 0) {
-                        Surface(
-                            modifier = Modifier
-                                .align(Alignment.TopEnd)
-                                .padding(Spacing.s),
-                            shape = MaterialTheme.shapes.small,
-                            color = MaterialTheme.colorScheme.secondaryContainer,
-                            contentColor = MaterialTheme.colorScheme.onSecondaryContainer
-                        ) {
-                            Text(
-                                text = "${run.completedCount}/${run.totalCount}",
-                                modifier = Modifier.padding(horizontal = Spacing.s, vertical = 2.dp),
-                                style = monoSmallStyle()
-                            )
+
+                        if (run.isFullyCompleted || run.completedCount > 0) {
+                            Spacer(Modifier.width(Spacing.xs))
+                        }
+
+                        if (run.isFullyCompleted) {
+                            Surface(
+                                shape = MaterialTheme.shapes.small,
+                                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                contentColor = MaterialTheme.colorScheme.onSurfaceVariant
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = Spacing.s, vertical = 2.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(Spacing.xs)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.CheckCircle,
+                                        contentDescription = "Completed",
+                                        modifier = Modifier.size(13.dp)
+                                    )
+                                    Text(
+                                        text = "Done",
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        style = MaterialTheme.typography.labelSmallEmphasized
+                                    )
+                                }
+                            }
+                        } else if (run.completedCount > 0) {
+                            Surface(
+                                shape = MaterialTheme.shapes.small,
+                                color = MaterialTheme.colorScheme.secondaryContainer,
+                                contentColor = MaterialTheme.colorScheme.onSecondaryContainer
+                            ) {
+                                Text(
+                                    text = "${run.completedCount}/${run.totalCount}",
+                                    modifier = Modifier.padding(horizontal = Spacing.s, vertical = 2.dp),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    style = monoSmallStyle()
+                                )
+                            }
                         }
                     }
 
@@ -1025,15 +1119,10 @@ private fun ComicRunCard(
 
 @OptIn(ExperimentalFoundationApi::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
-private fun ExpandedComicRunPanel(
+private fun ExpandedComicRunHeader(
     run: LibraryShelfEntry.Run,
-    queuePositions: Map<Long, Int>,
-    selectedComicId: Long?,
     onCollapse: () -> Unit,
     onRunLongClick: () -> Unit,
-    onIssueClick: (ComicEntity) -> Unit,
-    onIssueLongClick: (ComicEntity) -> Unit,
-    onToggleIssueCompleted: (ComicEntity) -> Unit,
     modifier: Modifier = Modifier
 ) {
     Surface(
@@ -1042,95 +1131,63 @@ private fun ExpandedComicRunPanel(
         color = MaterialTheme.colorScheme.surfaceContainerLow,
         contentColor = MaterialTheme.colorScheme.onSurface
     ) {
-        Column(
+        Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(Spacing.m),
-            verticalArrangement = Arrangement.spacedBy(Spacing.m)
-        ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(MaterialTheme.shapes.large)
-                    .combinedClickable(
-                        onClick = onCollapse,
-                        onLongClick = onRunLongClick
-                    )
-                    .padding(horizontal = Spacing.s, vertical = Spacing.xs),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(Spacing.m)
-            ) {
-                Box(
-                    modifier = Modifier
-                        .width(42.dp)
-                        .aspectRatio(0.72f)
-                        .clip(MaterialTheme.shapes.small)
-                        .background(MaterialTheme.colorScheme.surfaceContainerHighest)
-                ) {
-                    ComicCoverArt(
-                        comic = run.coverComic,
-                        grayscale = run.isFullyCompleted
-                    )
-                }
-
-                Column(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(2.dp)
-                ) {
-                    Text(
-                        text = run.title,
-                        color = if (run.isFullyCompleted) {
-                            MaterialTheme.colorScheme.onSurfaceVariant
-                        } else {
-                            MaterialTheme.colorScheme.onSurface
-                        },
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        style = MaterialTheme.typography.titleMediumEmphasized
-                    )
-                    Text(
-                        text = "${run.totalCount} issues (${run.issueRangeLabel}) • ${run.completedCount}/${run.totalCount} completed",
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        style = monoSmallStyle()
-                    )
-                }
-
-                IconButton(
+                .clip(MaterialTheme.shapes.extraLarge)
+                .combinedClickable(
                     onClick = onCollapse,
-                    modifier = Modifier.size(48.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.ExpandLess,
-                        contentDescription = "Collapse ${run.title}"
-                    )
-                }
+                    onLongClick = onRunLongClick
+                )
+                .padding(horizontal = Spacing.m, vertical = Spacing.s),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(Spacing.m)
+        ) {
+            Box(
+                modifier = Modifier
+                    .width(42.dp)
+                    .aspectRatio(0.72f)
+                    .clip(MaterialTheme.shapes.small)
+                    .background(MaterialTheme.colorScheme.surfaceContainerHighest)
+            ) {
+                ComicCoverArt(
+                    comic = run.coverComic,
+                    grayscale = run.isFullyCompleted
+                )
             }
 
             Column(
-                modifier = Modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(ListItemDefaults.SegmentedGap)
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
             ) {
-                run.issues.forEachIndexed { index, issue ->
-                    val topCorner = if (index == 0) 16.dp else 4.dp
-                    val bottomCorner = if (index == run.issues.lastIndex) 16.dp else 4.dp
-                    val itemShape = RoundedCornerShape(
-                        topStart = topCorner,
-                        topEnd = topCorner,
-                        bottomEnd = bottomCorner,
-                        bottomStart = bottomCorner
-                    )
-                    RunIssueRow(
-                        issue = issue,
-                        shape = itemShape,
-                        queuePosition = queuePositions[issue.comic.id],
-                        selected = selectedComicId == issue.comic.id,
-                        onClick = { onIssueClick(issue.comic) },
-                        onLongClick = { onIssueLongClick(issue.comic) },
-                        onToggleCompleted = { onToggleIssueCompleted(issue.comic) }
-                    )
-                }
+                Text(
+                    text = run.title,
+                    color = if (run.isFullyCompleted) {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    } else {
+                        MaterialTheme.colorScheme.onSurface
+                    },
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    style = MaterialTheme.typography.titleMediumEmphasized
+                )
+                Text(
+                    text = "${run.totalCount} issues (${run.issueRangeLabel}) • ${run.completedCount}/${run.totalCount} completed",
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    style = monoSmallStyle()
+                )
+            }
+
+            IconButton(
+                onClick = onCollapse,
+                modifier = Modifier.size(48.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.ExpandLess,
+                    contentDescription = "Collapse ${run.title}"
+                )
             }
         }
     }
@@ -1145,7 +1202,8 @@ private fun RunIssueRow(
     selected: Boolean,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
-    onToggleCompleted: () -> Unit
+    onToggleCompleted: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
     val comic = issue.comic
     val containerColor = when {
@@ -1158,9 +1216,14 @@ private fun RunIssueRow(
         comic.isCompleted -> MaterialTheme.colorScheme.onSurfaceVariant
         else -> MaterialTheme.colorScheme.onSurface
     }
+    val secondaryTextColor = if (selected) {
+        MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.8f)
+    } else {
+        MaterialTheme.colorScheme.onSurfaceVariant
+    }
 
     Surface(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .clip(shape)
             .combinedClickable(
@@ -1261,8 +1324,9 @@ private fun RunIssueRow(
                     )
                     Text(
                         text = "Indexing ${comic.processedPages}/${comic.pageCount}",
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = secondaryTextColor,
                         maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                         style = monoSmallStyle()
                     )
                 } else {
@@ -1281,7 +1345,7 @@ private fun RunIssueRow(
                     }
                     Text(
                         text = meta,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = secondaryTextColor,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         style = monoSmallStyle()
@@ -1304,10 +1368,10 @@ private fun RunIssueRow(
                     } else {
                         "Mark ${comic.title} as completed"
                     },
-                    tint = if (comic.isCompleted) {
-                        MaterialTheme.colorScheme.primary
-                    } else {
-                        MaterialTheme.colorScheme.onSurfaceVariant
+                    tint = when {
+                        comic.isCompleted && selected -> MaterialTheme.colorScheme.onSecondaryContainer
+                        comic.isCompleted -> MaterialTheme.colorScheme.primary
+                        else -> secondaryTextColor
                     }
                 )
             }
@@ -1331,10 +1395,9 @@ private fun SequentialQueueStatusBanner(queueSummary: QueueSummary) {
                 .padding(Spacing.l),
             verticalArrangement = Arrangement.spacedBy(Spacing.m)
         ) {
-            Row(
+            Column(
                 modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(Spacing.m)
+                verticalArrangement = Arrangement.spacedBy(Spacing.s)
             ) {
                 Surface(
                     shape = MaterialTheme.shapes.medium,
@@ -1358,6 +1421,7 @@ private fun SequentialQueueStatusBanner(queueSummary: QueueSummary) {
                                 "Sequential queue"
                             },
                             maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                             style = MaterialTheme.typography.labelMediumEmphasized
                         )
                     }
@@ -1365,8 +1429,8 @@ private fun SequentialQueueStatusBanner(queueSummary: QueueSummary) {
 
                 Text(
                     text = active.title,
-                    modifier = Modifier.weight(1f),
-                    maxLines = 1,
+                    modifier = Modifier.fillMaxWidth(),
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                     style = MaterialTheme.typography.titleSmallEmphasized
                 )
@@ -1434,7 +1498,11 @@ private fun LibraryFilterGroup(
                     .semantics { role = Role.RadioButton },
                 shapes = shapes
             ) {
-                Text(filter.label)
+                Text(
+                    text = filter.label,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
         }
     }
@@ -1515,6 +1583,7 @@ private fun ContinueReadingHeroCard(
 private fun ExpandedComicDetailPane(
     comic: ComicEntity?,
     queuePosition: Int?,
+    bottomContentPadding: Dp,
     onRead: (ComicEntity) -> Unit,
     onToggleCompleted: (ComicEntity) -> Unit,
     onToggleReadingMode: (ComicEntity) -> Unit,
@@ -1548,7 +1617,12 @@ private fun ExpandedComicDetailPane(
                 modifier = Modifier
                     .fillMaxSize()
                     .verticalScroll(rememberScrollState())
-                    .padding(Spacing.xl),
+                    .padding(
+                        start = Spacing.xl,
+                        top = Spacing.xl,
+                        end = Spacing.xl,
+                        bottom = bottomContentPadding
+                    ),
                 verticalArrangement = Arrangement.spacedBy(Spacing.l)
             ) {
                 Box(
@@ -1643,6 +1717,32 @@ private fun ExpandedComicDetailPane(
                             )
                             Text(
                                 text = "Waiting in queue • #${queuePosition ?: 1}",
+                                style = MaterialTheme.typography.labelMediumEmphasized
+                            )
+                        }
+                    }
+                } else if (comic.processingStatus == ProcessingStatus.FAILED) {
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = MaterialTheme.shapes.medium,
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        contentColor = MaterialTheme.colorScheme.onErrorContainer
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(
+                                horizontal = Spacing.m,
+                                vertical = Spacing.s
+                            ),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(Spacing.s)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.ErrorOutline,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = "Indexing failed. Tap Re-index below to retry.",
                                 style = MaterialTheme.typography.labelMediumEmphasized
                             )
                         }
@@ -1827,6 +1927,11 @@ private fun ComicLibraryCard(
     } else {
         MaterialTheme.colorScheme.onSurface
     }
+    val cardSecondaryContent = if (selected) {
+        MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.8f)
+    } else {
+        MaterialTheme.colorScheme.onSurfaceVariant
+    }
 
     Card(
         modifier = modifier
@@ -1948,6 +2053,8 @@ private fun ComicLibraryCard(
                                         )
                                         Text(
                                             text = "${comic.processedPages}/${comic.pageCount} • ${ComicQueuePlanner.formatEtaDuration(comic.estimatedSecondsRemaining)}",
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
                                             style = monoSmallStyle()
                                         )
                                     } else {
@@ -1956,6 +2063,8 @@ private fun ComicLibraryCard(
                                         )
                                         Text(
                                             text = "Indexing",
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
                                             style = MaterialTheme.typography.labelSmallEmphasized
                                         )
                                     }
@@ -2058,7 +2167,7 @@ private fun ComicLibraryCard(
                 }
                 Text(
                     text = progressLabel,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = cardSecondaryContent,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     style = monoSmallStyle()
@@ -2073,13 +2182,17 @@ private fun ComicCoverArt(
     comic: ComicEntity,
     grayscale: Boolean = false
 ) {
-    if (comic.coverImagePath.isNotBlank() && File(comic.coverImagePath).exists()) {
+    var loadFailed by remember(comic.coverImagePath) { mutableStateOf(false) }
+
+    if (comic.coverImagePath.isNotBlank() && !loadFailed) {
+        val coverModel = remember(comic.coverImagePath) { File(comic.coverImagePath) }
         AsyncImage(
-            model = File(comic.coverImagePath),
+            model = coverModel,
             contentDescription = comic.title,
             modifier = Modifier.fillMaxSize(),
             contentScale = ContentScale.Crop,
-            colorFilter = if (grayscale) CompletedCoverColorFilter else null
+            colorFilter = if (grayscale) CompletedCoverColorFilter else null,
+            onError = { loadFailed = true }
         )
     } else {
         Box(
@@ -2108,10 +2221,18 @@ private fun ComicCoverArt(
 @Composable
 private fun EmptyLibraryPlaceholder(
     onImportClick: () -> Unit,
+    bottomInset: Dp = 0.dp,
     modifier: Modifier = Modifier
 ) {
     Column(
-        modifier = modifier.padding(Spacing.xxl),
+        modifier = modifier
+            .verticalScroll(rememberScrollState())
+            .padding(
+                start = Spacing.xxl,
+                top = Spacing.xxl,
+                end = Spacing.xxl,
+                bottom = Spacing.xxl + bottomInset
+            ),
         verticalArrangement = Arrangement.Center,
         horizontalAlignment = Alignment.CenterHorizontally
     ) {

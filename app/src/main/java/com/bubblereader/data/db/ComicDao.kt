@@ -37,7 +37,7 @@ interface ComicDao {
         queued: ProcessingStatus = ProcessingStatus.QUEUED
     ): Int
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Insert(onConflict = OnConflictStrategy.ABORT)
     suspend fun insertComic(comic: ComicEntity): Long
 
     @Update
@@ -71,6 +71,13 @@ interface ComicDao {
 
     @Query("UPDATE comics SET isCompleted = :isCompleted WHERE id IN (:comicIds)")
     suspend fun updateCompletedForComics(comicIds: List<Long>, isCompleted: Boolean)
+
+    @Query(
+        "UPDATE comics SET isCompleted = 0, " +
+            "lastReadPage = CASE WHEN pageCount > 0 AND lastReadPage >= pageCount - 1 THEN 0 ELSE lastReadPage END " +
+            "WHERE id IN (:comicIds)"
+    )
+    suspend fun markComicsUnreadAndResetFinishedPages(comicIds: List<Long>)
 
     @Query("UPDATE comics SET bubbleSortVersion = :sortVersion WHERE id = :comicId")
     suspend fun updateBubbleSortVersion(comicId: Long, sortVersion: Int)
