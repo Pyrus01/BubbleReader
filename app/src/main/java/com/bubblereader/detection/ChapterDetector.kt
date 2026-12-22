@@ -19,13 +19,14 @@ import kotlin.coroutines.resumeWithException
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.suspendCancellableCoroutine
 import org.xmlpull.v1.XmlPullParser
 
 object ChapterDetector {
-    const val CURRENT_DETECTOR_VERSION = 2
+    const val CURRENT_DETECTOR_VERSION = 3
 
     private const val TAG = "ChapterDetector"
     private const val MIN_PAGES_FOR_AUTO_CHAPTERS = 12
@@ -44,7 +45,7 @@ object ChapterDetector {
         """^\s*(prologue|epilogue|interlude|prelude|afterword|extras?|cover gallery)\b""",
         RegexOption.IGNORE_CASE,
     )
-    private val QUOTED_TITLE_REGEX = Regex("""^[\s"'“”‘’]*["“]([^"”]{2,48})["”][\s"'“”‘’]*$""")
+    private val QUOTED_TITLE_REGEX = Regex("""^[\s"'“”‘’]*["“]([^"”]{2,52})["”][\s"'“”‘’]*$""")
     private val END_OF_ISSUE_REGEX = Regex(
         """\b(to be continued|next issue|next:|continued in|end of part|end of chapter|end of book)\b""",
         RegexOption.IGNORE_CASE,
@@ -115,6 +116,7 @@ object ChapterDetector {
         val panelCount: Int,
         val visual: VisualMetrics,
         val rawText: String,
+        val normFullText: String,
         val lines: List<OcrLineInfo>,
     )
 
@@ -131,6 +133,13 @@ object ChapterDetector {
         var isExplicitMarker: Boolean = false,
         var isTemplateOpener: Boolean = false,
         var title: String? = null,
+    )
+
+    private data class OnlinePageMatch(
+        val entryIndex: Int,
+        val entry: OnlineChapterEntry,
+        val pageIndex: Int,
+        val score: Float,
     )
 
     suspend fun detect(
@@ -167,20 +176,15 @@ object ChapterDetector {
             }
         }
 
-        // Tier 2: On-device ML Kit OCR + Visual Template Clustering + Indicia + Panel-Aware Heuristics
-        val fromOcr = detectWithOcrAndTemplates(
+        // Tier 2 (Primary for collected editions): Online catalog lookup + On-device OCR alignment
+        // Tier 3 (Fallback): On-device repeating template + quoted title + indicia detection
+        return detectWithOnlineAndOcr(
             pageSource = pageSource,
             comicTitle = comicTitle,
             totalPages = totalPages,
             bubbleCountsByPage = bubbleCountsByPage,
             onProgress = onProgress,
         )
-        if (fromOcr.size >= 2) {
-            Log.i(TAG, "Detected ${fromOcr.size} chapters via on-device OCR/template scan for '$comicTitle'")
-            return fromOcr
-        }
-
-        return emptyList()
     }
 
     internal fun detectFromComicInfoXml(xml: String, totalPages: Int): List<DetectedChapter> {
@@ -317,14 +321,26 @@ object ChapterDetector {
         return emptyList()
     }
 
-    private suspend fun detectWithOcrAndTemplates(
+    private suspend fun detectWithOnlineAndOcr(
         pageSource: ComicPageSource,
         comicTitle: String,
         totalPages: Int,
         bubbleCountsByPage: Map<Int, Int>,
         onProgress: ((scanned: Int, total: Int) -> Unit)?,
     ): List<DetectedChapter> {
-        val candidatePages = selectCandidatePages(totalPages, bubbleCountsByPage)
+        // Step 1: Query online comic databases first (gracefully returns emptyList if offline or unknown)
+        val onlineCatalog = try {
+            OnlineChapterCatalog.lookup(comicTitle)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Log.w(TAG, "Online chapter catalog lookup failed: ${t.message}")
+            emptyList()
+        }
+
+        // Step 2: Select candidate pages (broader <= 2 bubbles when online catalog is present so splash openers are caught)
+        val maxCandidateBubbles = if (onlineCatalog.isNotEmpty()) 2 else 1
+        val candidatePages = selectCandidatePages(totalPages, bubbleCountsByPage, maxCandidateBubbles)
         if (candidatePages.isEmpty()) {
             onProgress?.invoke(totalPages, totalPages)
             return emptyList()
@@ -353,13 +369,15 @@ object ChapterDetector {
                     }
                     val ocrText = runCatching { recognizeText(recognizer, bitmap) }.getOrNull()
                     val lines = extractOcrLines(ocrText, bitmap.width, bitmap.height)
+                    val rawText = ocrText?.text?.trim().orEmpty()
                     analyses.add(
                         PageAnalysis(
                             pageIndex = pageIndex,
                             bubbleCount = bubbleCount,
                             panelCount = panelCount,
                             visual = visual,
-                            rawText = ocrText?.text?.trim().orEmpty(),
+                            rawText = rawText,
+                            normFullText = normalizePhrase(rawText),
                             lines = lines,
                         ),
                     )
@@ -375,47 +393,314 @@ object ChapterDetector {
 
         if (analyses.isEmpty()) return emptyList()
 
-        // 1. Parse front-matter indicia/TOC (pages 0..9) for expected issue count & secondary series titles
+        // Run local signal analysis (used both to support online alignment and as offline fallback)
         val indicia = parseIndiciaFromFrontMatter(analyses.filter { it.pageIndex <= 9 })
         val titleKeywords = extractTitleKeywords(comicTitle) + indicia.extraSeriesKeywords
-        if (indicia.expectedIssueCount != null) {
-            Log.i(TAG, "Indicia indicates ~${indicia.expectedIssueCount} issues, extra keywords=${indicia.extraSeriesKeywords}")
-        }
-
-        // 2. Discover cross-page repeating boilerplate text across low-bubble candidate pages
         val boilerplatePhrases = findRepeatingBoilerplatePhrases(analyses)
-        if (boilerplatePhrases.isNotEmpty()) {
-            Log.i(TAG, "Detected ${boilerplatePhrases.size} repeating opener boilerplate phrases")
-        }
-
-        // 3. Discover cross-page visual template clusters (e.g. Hickman Avengers Machine white pages / dark title cards)
+        val boilerplateWords = findRepeatingBoilerplateWords(analyses)
         val visualTemplatePages = findVisualTemplatePages(analyses, totalPages)
-        if (visualTemplatePages.isNotEmpty()) {
-            Log.i(TAG, "Detected ${visualTemplatePages.size} visual template opener pages")
-        }
 
-        // 4. Score every analyzed candidate page combining all signals
-        val signals = LinkedHashMap<Int, CandidateSignal>()
+        val localSignals = LinkedHashMap<Int, CandidateSignal>()
         for (analysis in analyses) {
             evaluatePageAnalysis(
                 analysis = analysis,
                 totalPages = totalPages,
                 titleKeywords = titleKeywords,
                 boilerplatePhrases = boilerplatePhrases,
+                boilerplateWords = boilerplateWords,
                 visualTemplatePages = visualTemplatePages,
-                signals = signals,
+                signals = localSignals,
             )
         }
 
-        return consolidateSignalsToChapters(signals, totalPages, indicia.expectedIssueCount)
+        // Step 3: If online catalog succeeded, align its exact chapter titles onto scanned pages first!
+        if (onlineCatalog.size >= 2) {
+            val onlineAligned = alignOnlineCatalogToPages(
+                catalog = onlineCatalog,
+                analyses = analyses,
+                localSignals = localSignals,
+                totalPages = totalPages,
+            )
+            if (onlineAligned.size >= 2) {
+                Log.i(TAG, "Online-guided alignment produced ${onlineAligned.size} chapters for '$comicTitle'")
+                return onlineAligned
+            }
+        }
+
+        // Step 4: Offline fallback using improved local template + quoted-title heuristics
+        return consolidateSignalsToChapters(localSignals, totalPages, indicia.expectedIssueCount)
+    }
+
+    private fun alignOnlineCatalogToPages(
+        catalog: List<OnlineChapterEntry>,
+        analyses: List<PageAnalysis>,
+        localSignals: Map<Int, CandidateSignal>,
+        totalPages: Int,
+    ): List<DetectedChapter> {
+        val entriesWithAliases = catalog.withIndex().filter { it.value.searchAliases.isNotEmpty() }
+        if (entriesWithAliases.size < 2) return emptyList()
+
+        // Exclude front-matter TOC/indicia pages (0..8) that mention >= 3 catalog titles on a single page
+        val tocPages = HashSet<Int>()
+        for (page in analyses) {
+            if (page.pageIndex > 8) break
+            val distinctMatches = entriesWithAliases.count { (_, entry) ->
+                entry.searchAliases.any { alias ->
+                    val norm = normalizePhrase(alias)
+                    norm.length >= 5 && page.normFullText.contains(norm)
+                }
+            }
+            if (distinctMatches >= 3) {
+                tocPages.add(page.pageIndex)
+            }
+        }
+
+        // Score every (catalogEntry, page) pair
+        val allMatches = mutableListOf<OnlinePageMatch>()
+        for ((entryIdx, entry) in entriesWithAliases) {
+            for (page in analyses) {
+                if (page.pageIndex in tocPages) continue
+                if (page.normFullText.length < 3) continue
+                val score = scoreOnlineEntryOnPage(entry, page, totalPages)
+                if (score >= 7.5f) {
+                    allMatches.add(
+                        OnlinePageMatch(
+                            entryIndex = entryIdx,
+                            entry = entry,
+                            pageIndex = page.pageIndex,
+                            score = score,
+                        ),
+                    )
+                }
+            }
+        }
+
+        if (allMatches.isEmpty()) return emptyList()
+
+        // Greedy best-first 1-to-1 assignment (enforcing >= 4 page spacing between distinct chapters)
+        val sortedMatches = allMatches.sortedWith(
+            compareByDescending<OnlinePageMatch> { it.score }
+                .thenBy { it.pageIndex },
+        )
+        val matchedEntries = HashSet<Int>()
+        val selected = mutableListOf<OnlinePageMatch>()
+
+        for (match in sortedMatches) {
+            if (match.entryIndex in matchedEntries) continue
+            val tooClose = selected.any { abs(it.pageIndex - match.pageIndex) < 4 }
+            if (tooClose) continue
+            matchedEntries.add(match.entryIndex)
+            selected.add(match)
+        }
+
+        val minRequired = if (catalog.size <= 4) 2 else 3
+        if (selected.size < minRequired) return emptyList()
+
+        // Sort chronologically by pageIndex (respects interleaved TPB/Omnibus reading order!)
+        val chronological = selected.sortedBy { it.pageIndex }.toMutableList()
+
+        // Cover-page lookback: if an unclaimed Cover page sits 1-2 pages right before a matched title page,
+        // anchor the chapter start at the Cover page so the user starts cleanly at the cover!
+        val anchoredStarts = mutableListOf<Pair<Int, String>>()
+        for (i in chronological.indices) {
+            val match = chronological[i]
+            val prevEndBound = if (i > 0) chronological[i - 1].pageIndex + 4 else 0
+            var startPage = match.pageIndex
+
+            for (lookback in 1..2) {
+                val candPage = match.pageIndex - lookback
+                if (candPage < prevEndBound) break
+                val sig = localSignals[candPage]
+                if (sig != null && sig.isCover && !sig.isRecapOrCredits) {
+                    startPage = candPage
+                }
+            }
+            anchoredStarts.add(startPage to match.entry.displayTitle)
+        }
+
+        // Fill huge unmatched gaps (>= 38 pages) using strong local template/quoted-title openers
+        // (catches any issue whose stylized title font ML Kit didn't read cleanly)
+        val gapFilled = anchoredStarts.toMutableList()
+        val sortedBeforeFill = anchoredStarts.sortedBy { it.first }
+        for (i in sortedBeforeFill.indices) {
+            val gapStart = sortedBeforeFill[i].first + MIN_OCR_CHAPTER_SPAN
+            val gapEnd = if (i + 1 < sortedBeforeFill.size) {
+                sortedBeforeFill[i + 1].first - MIN_OCR_CHAPTER_SPAN
+            } else {
+                totalPages - 1
+            }
+            val gapSize = gapEnd - gapStart + 1
+            if (gapSize >= 22) {
+                val localInGap = localSignals.values
+                    .filter { sig ->
+                        sig.pageIndex in gapStart..gapEnd &&
+                            (sig.isTemplateOpener || sig.isExplicitMarker || sig.score >= 5.5f)
+                    }
+                    .sortedBy { it.pageIndex }
+                val mergedGap = mergeNearbySignals(localInGap, MIN_OCR_CHAPTER_SPAN)
+                for (sig in mergedGap) {
+                    val isBackGallery = sig.pageIndex >= (totalPages * 0.85f).toInt() &&
+                        sig.title?.contains("cover gallery", ignoreCase = true) == true
+                    val label = when {
+                        isBackGallery -> "Covers & Extras"
+                        !sig.title.isNullOrBlank() -> sig.title!!
+                        else -> ""
+                    }
+                    gapFilled.add(sig.pageIndex to label)
+                }
+            }
+        }
+
+        // Also collapse any explicit Cover Gallery / back extras after the last chapter
+        val lastMatchedPage = gapFilled.maxOfOrNull { it.first } ?: 0
+        val backZoneStart = max(lastMatchedPage + MIN_OCR_CHAPTER_SPAN, (totalPages * 0.85f).toInt())
+        val backGalleryHit = localSignals.values
+            .filter { it.pageIndex >= backZoneStart && (it.isCover || it.title?.contains("cover gallery", ignoreCase = true) == true) }
+            .minByOrNull { it.pageIndex }
+        if (backGalleryHit != null && gapFilled.none { abs(it.first - backGalleryHit.pageIndex) < MIN_CHAPTER_SPAN }) {
+            val backCount = localSignals.values.count { it.pageIndex >= backGalleryHit.pageIndex && it.isCover }
+            if (backCount >= 3 || backGalleryHit.title?.contains("cover gallery", ignoreCase = true) == true) {
+                gapFilled.add(backGalleryHit.pageIndex to "Covers & Extras")
+            }
+        }
+
+        val finalStarts = dedupeStartsBySpan(gapFilled, MIN_CHAPTER_SPAN)
+        return buildChaptersFromStarts(
+            rawStarts = finalStarts,
+            totalPages = totalPages,
+            source = ChapterEntity.SOURCE_ONLINE,
+            preserveTitlesAsIs = true,
+        )
+    }
+
+    private fun scoreOnlineEntryOnPage(
+        entry: OnlineChapterEntry,
+        page: PageAnalysis,
+        totalPages: Int,
+    ): Float {
+        var bestAliasScore = 0f
+
+        for (alias in entry.searchAliases) {
+            val normAlias = normalizePhrase(alias)
+            if (normAlias.length < 3) continue
+            val aliasWords = normAlias.split(' ').filter { it.length >= 2 }
+            if (aliasWords.isEmpty()) continue
+            val isShortSingleWord = aliasWords.size == 1 && normAlias.length <= 8
+
+            // 1. Check individual OCR lines (exact, quoted, or fuzzy Levenshtein match)
+            for (line in page.lines) {
+                val lineNorm = line.normText
+                if (lineNorm.length < 3) continue
+                val isQuoted = QUOTED_TITLE_REGEX.matches(line.text.trim()) ||
+                    (line.text.contains('"') || line.text.contains('“') || line.text.contains('”'))
+
+                val sim = if (lineNorm == normAlias) {
+                    1.0f
+                } else if (normAlias.length >= 5 && abs(lineNorm.length - normAlias.length) <= max(2, normAlias.length / 4)) {
+                    normalizedSimilarity(lineNorm, normAlias)
+                } else {
+                    0f
+                }
+
+                if (sim >= 0.84f) {
+                    // For short single words like "Infinity", require either quotes, low bubbles, or centered display size
+                    if (isShortSingleWord && !isQuoted && page.bubbleCount >= 2 && line.heightRatio < 0.025f) {
+                        continue
+                    }
+                    var s = 9.5f * sim
+                    if (isQuoted) s += 2.5f
+                    if (line.centerXRatio in 0.22f..0.78f) s += 1.0f
+                    if (line.heightRatio >= 0.022f) s += 1.0f
+                    if (s > bestAliasScore) bestAliasScore = s
+                }
+            }
+
+            // 2. Multi-line or full-text substring match (for multi-word titles wrapped across 2-3 lines!)
+            if (bestAliasScore < 9.0f && (aliasWords.size >= 2 || normAlias.length >= 9)) {
+                if (containsWholePhrase(page.normFullText, normAlias)) {
+                    val s = if (aliasWords.size >= 3) 9.5f else 8.5f
+                    if (s > bestAliasScore) bestAliasScore = s
+                } else if (aliasWords.size >= 3) {
+                    // Fuzzy token overlap across the page (handles minor OCR glitches in long titles like
+                    // "The Death and Resurrection of Major Titans")
+                    val sigWords = aliasWords.filter { it.length >= 3 && it !in TITLE_STOP_WORDS }
+                    if (sigWords.size >= 2) {
+                        val hits = sigWords.count { w -> containsWholePhrase(page.normFullText, w) }
+                        val ratio = hits.toFloat() / sigWords.size.toFloat()
+                        if (ratio >= 0.75f) {
+                            val s = 7.5f + ratio * 2.0f
+                            if (s > bestAliasScore) bestAliasScore = s
+                        }
+                    }
+                }
+            }
+        }
+
+        if (bestAliasScore <= 0f) return 0f
+
+        // Context adjustments: title/opener pages have few/zero bubbles & low panel count
+        var total = bestAliasScore
+        when {
+            page.bubbleCount == 0 -> total += 2.5f
+            page.bubbleCount == 1 -> total += 1.0f
+            page.bubbleCount >= 4 -> total -= 2.5f
+        }
+        if (page.panelCount in 0..2) total += 1.5f
+        if (page.visual.solidBgRatio >= 0.35f) total += 1.0f
+        if (page.pageIndex >= (totalPages * 0.88f).toInt()) total -= 1.0f
+
+        return total
+    }
+
+    private fun containsWholePhrase(haystack: String, needle: String): Boolean {
+        if (needle.isBlank() || haystack.length < needle.length) return false
+        var idx = haystack.indexOf(needle)
+        while (idx >= 0) {
+            val leftOk = idx == 0 || haystack[idx - 1] == ' '
+            val end = idx + needle.length
+            val rightOk = end == haystack.length || haystack[end] == ' '
+            if (leftOk && rightOk) return true
+            idx = haystack.indexOf(needle, idx + 1)
+        }
+        return false
+    }
+
+    private fun normalizedSimilarity(a: String, b: String): Float {
+        if (a == b) return 1f
+        val maxLen = max(a.length, b.length)
+        if (maxLen == 0) return 1f
+        val dist = levenshteinDistance(a, b)
+        return (1f - dist.toFloat() / maxLen.toFloat()).coerceIn(0f, 1f)
+    }
+
+    private fun levenshteinDistance(a: String, b: String): Int {
+        val m = a.length
+        val n = b.length
+        var prev = IntArray(n + 1) { it }
+        var curr = IntArray(n + 1)
+        for (i in 1..m) {
+            curr[0] = i
+            val ca = a[i - 1]
+            for (j in 1..n) {
+                val cost = if (ca == b[j - 1]) 0 else 1
+                curr[j] = min(
+                    min(curr[j - 1] + 1, prev[j] + 1),
+                    prev[j - 1] + cost,
+                )
+            }
+            val tmp = prev
+            prev = curr
+            curr = tmp
+        }
+        return prev[n]
     }
 
     private fun selectCandidatePages(
         totalPages: Int,
         bubbleCountsByPage: Map<Int, Int>,
+        maxBubbleCount: Int,
     ): List<Int> {
         val candidates = LinkedHashSet<Int>()
-        // Always inspect front matter (indicia / TOC / cover / intro)
         for (p in 0 until min(10, totalPages)) {
             candidates.add(p)
         }
@@ -423,17 +708,16 @@ object ChapterDetector {
         if (bubbleCountsByPage.isNotEmpty()) {
             for (p in 0 until totalPages) {
                 val count = bubbleCountsByPage[p] ?: 0
-                if (count <= 1) {
+                if (count <= maxBubbleCount) {
                     candidates.add(p)
                 }
             }
-            // Ensure no long stretch (> 20 pages) goes unchecked
             var lastIncluded = 0
             for (p in 1 until totalPages) {
                 if (p in candidates) {
                     lastIncluded = p
-                } else if (p - lastIncluded >= 20) {
-                    val windowStart = (lastIncluded + 5).coerceAtMost(p)
+                } else if (p - lastIncluded >= 18) {
+                    val windowStart = (lastIncluded + 4).coerceAtMost(p)
                     val bestInWindow = (windowStart..p)
                         .sortedBy { bubbleCountsByPage[it] ?: 0 }
                         .take(3)
@@ -482,7 +766,6 @@ object ChapterDetector {
         val darkRatio = if (totalSamples > 0) darkSamples.toFloat() / totalSamples else 0f
         val solidBgRatio = max(whiteRatio, darkRatio)
 
-        // Uniform border ratio (clean white/black margins vs full-bleed art)
         var borderTotal = 0
         var borderSolid = 0
         val bx = max(1, w / 16)
@@ -504,7 +787,6 @@ object ChapterDetector {
         val uniformBorderRatio = if (borderTotal > 0) borderSolid.toFloat() / borderTotal else 0f
         val isFullBleed = uniformBorderRatio < 0.45f
 
-        // Compute 16x24 coarse visual layout fingerprint
         val cellW = w.toFloat() / FP_W
         val cellH = h.toFloat() / FP_H
         for (gy in 0 until FP_H) {
@@ -564,7 +846,6 @@ object ChapterDetector {
             val match = COLLECTING_REGEX.find(page.rawText) ?: continue
             val snippet = match.groupValues[2].substringBefore("\n\n").take(350)
 
-            // Extract issue ranges like #1-5
             val rangeSpans = mutableListOf<IntRange>()
             for (rm in ISSUE_RANGE_REGEX.findAll(snippet)) {
                 val start = rm.groupValues[1].toIntOrNull()
@@ -574,14 +855,12 @@ object ChapterDetector {
                     rangeSpans.add(rm.range)
                 }
             }
-            // Extract standalone single issues like #12 (not already part of a range)
             for (sm in SINGLE_ISSUE_REGEX.findAll(snippet)) {
                 val inRange = rangeSpans.any { sm.range.first in it }
                 if (!inRange) {
                     totalExpected += 1
                 }
             }
-            // Extract secondary series titles mentioned (e.g. "New Avengers", "Infinity")
             for (seriesMatch in SERIES_BEFORE_HASH_REGEX.findAll(snippet)) {
                 val seriesText = seriesMatch.groupValues[1]
                 extraKeywords.addAll(extractTitleKeywords(seriesText))
@@ -596,7 +875,6 @@ object ChapterDetector {
     }
 
     private fun findRepeatingBoilerplatePhrases(analyses: List<PageAnalysis>): Set<String> {
-        // Count how many distinct 0-bubble pages (non-spread) contain each normalized phrase
         val pagesByPhrase = HashMap<String, MutableList<Int>>()
         for (page in analyses) {
             if (page.bubbleCount > 0 || page.visual.isDoubleSpread) continue
@@ -607,12 +885,11 @@ object ChapterDetector {
                 if (seenOnPage.add(norm)) {
                     pagesByPhrase.getOrPut(norm) { mutableListOf() }.add(page.pageIndex)
                 }
-                // Also index 2-3 word chunks separated by dots/bullets (e.g. "CAPTAIN AMERICA • IRON MAN")
-                val parts = line.text.split('•', '·', '|', '/')
+                val parts = line.text.split('•', '·', '|', '/', '-')
                 if (parts.size >= 2) {
                     for (part in parts) {
                         val normPart = normalizePhrase(part)
-                        if (normPart.length >= 6 && seenOnPage.add(normPart)) {
+                        if (normPart.length >= 5 && seenOnPage.add(normPart)) {
                             pagesByPhrase.getOrPut(normPart) { mutableListOf() }.add(page.pageIndex)
                         }
                     }
@@ -625,7 +902,6 @@ object ChapterDetector {
             if (pageList.size !in 3..60) continue
             val sorted = pageList.sorted()
             val gaps = (1 until sorted.size).map { sorted[it] - sorted[it - 1] }
-            // True chapter-opener boilerplate repeats across separated issues (not consecutive page footers)
             if (median(gaps) >= 6) {
                 boilerplate.add(phrase)
             }
@@ -633,11 +909,35 @@ object ChapterDetector {
         return boilerplate
     }
 
+    private fun findRepeatingBoilerplateWords(analyses: List<PageAnalysis>): Set<String> {
+        val pagesByWord = HashMap<String, MutableList<Int>>()
+        for (page in analyses) {
+            if (page.bubbleCount > 0 || page.visual.isDoubleSpread) continue
+            val seenOnPage = HashSet<String>()
+            for (word in page.normFullText.split(' ')) {
+                if (word.length < 4 || word.all { it.isDigit() }) continue
+                if (seenOnPage.add(word)) {
+                    pagesByWord.getOrPut(word) { mutableListOf() }.add(page.pageIndex)
+                }
+            }
+        }
+        val out = HashSet<String>()
+        for ((word, pageList) in pagesByWord) {
+            if (pageList.size !in 3..60) continue
+            val sorted = pageList.sorted()
+            val gaps = (1 until sorted.size).map { sorted[it] - sorted[it - 1] }
+            if (median(gaps) >= 6) {
+                out.add(word)
+            }
+        }
+        return out
+    }
+
     private fun findVisualTemplatePages(analyses: List<PageAnalysis>, totalPages: Int): Set<Int> {
         val eligible = analyses.filter { page ->
             page.bubbleCount <= 0 &&
                 !page.visual.isDoubleSpread &&
-                (page.visual.solidBgRatio >= 0.42f || page.panelCount <= 2)
+                (page.visual.solidBgRatio >= 0.38f || page.panelCount <= 2)
         }
         if (eligible.size < 3) return emptySet()
 
@@ -654,8 +954,7 @@ object ChapterDetector {
             for (j in (i + 1) until eligible.size) {
                 if (visited[j]) continue
                 val sim = fingerprintSimilarity(fpI, eligible[j].visual.fingerprint)
-                if (sim >= 0.87f) {
-                    // Reject pure solid-blank pages (e.g. random white spacer pages) unless they have OCR text
+                if (sim >= 0.86f) {
                     cluster.add(j)
                     visited[j] = true
                 }
@@ -692,6 +991,7 @@ object ChapterDetector {
         totalPages: Int,
         titleKeywords: Set<String>,
         boilerplatePhrases: Set<String>,
+        boilerplateWords: Set<String>,
         visualTemplatePages: Set<Int>,
         signals: MutableMap<Int, CandidateSignal>,
     ) {
@@ -702,7 +1002,6 @@ object ChapterDetector {
         val visual = analysis.visual
         val lines = analysis.lines
 
-        // "To Be Continued" / "Next Issue" boosts the NEXT page as chapter start
         if (rawText.isNotBlank() && END_OF_ISSUE_REGEX.containsMatchIn(rawText) && pageIndex + 1 < totalPages) {
             val nextSig = signals.getOrPut(pageIndex + 1) { CandidateSignal(pageIndex + 1) }
             nextSig.score += 4.0f
@@ -710,7 +1009,7 @@ object ChapterDetector {
 
         val sig = signals.getOrPut(pageIndex) { CandidateSignal(pageIndex) }
 
-        // A. Cross-page repeating template signals (Hickman Avengers Machine / roster / dark title pages!)
+        // A. Cross-page repeating template signals
         val boilerplateHits = if (bubbleCount <= 0 && !visual.isDoubleSpread) {
             countBoilerplateHits(lines, boilerplatePhrases)
         } else {
@@ -725,40 +1024,41 @@ object ChapterDetector {
             sig.score += templateScore
             sig.isTemplateOpener = true
             if (sig.title == null) {
-                sig.title = extractUniqueTitleFromTemplatePage(lines, boilerplatePhrases)
+                sig.title = extractUniqueTitleFromTemplatePage(lines, boilerplatePhrases, boilerplateWords)
             }
         }
 
-        // B. Clean-layout graphic title / roster page (works even on 2-chapter books without a 3-page cluster)
-        val isCleanNonPanelPage = bubbleCount == 0 &&
+        // B. Quoted centered display title ANYWHERE on a 0-bubble page with solid/dark/light band
+        // (catches BOTH white Hickman Avengers "SUPERGUARDIAN" AND half-art/half-black New Avengers "WORLD EATER"!)
+        val hasSolidTitleZone = bubbleCount == 0 &&
             !visual.isDoubleSpread &&
-            visual.solidBgRatio >= 0.45f &&
-            visual.uniformBorderRatio >= 0.72f &&
-            (analysis.panelCount in 0..2)
-        if (isCleanNonPanelPage && lines.isNotEmpty()) {
-            val quotedTitle = findQuotedDisplayTitle(lines)
-            val largeCenteredTitle = findLargeCenteredTitle(lines, boilerplatePhrases)
+            (visual.darkRatio >= 0.35f || visual.whiteRatio >= 0.40f)
+        if (hasSolidTitleZone && lines.isNotEmpty()) {
+            val quotedTitle = findQuotedDisplayTitle(lines, boilerplatePhrases, boilerplateWords)
             if (quotedTitle != null) {
                 sig.score += 4.5f
                 sig.isTemplateOpener = true
                 if (sig.title == null) sig.title = quotedTitle
-            } else if (largeCenteredTitle != null && !sig.isTemplateOpener) {
-                sig.score += 3.5f
-                if (sig.title == null) sig.title = largeCenteredTitle
+            } else if (visual.uniformBorderRatio >= 0.70f && analysis.panelCount in 0..2 && !sig.isTemplateOpener) {
+                val largeCenteredTitle = findLargeCenteredTitle(lines, boilerplatePhrases, boilerplateWords)
+                if (largeCenteredTitle != null) {
+                    sig.score += 3.5f
+                    if (sig.title == null) sig.title = largeCenteredTitle
+                }
             }
         }
 
         // C. Explicit Chapter / Issue / Part header
         val chapterMatch = EXPLICIT_CHAPTER_REGEX.find(rawText)
         val specialMatch = SPECIAL_SECTION_REGEX.find(rawText)
-        if (chapterMatch != null && (bubbleCount <= 1 || isCleanNonPanelPage)) {
+        if (chapterMatch != null && (bubbleCount <= 1 || hasSolidTitleZone)) {
             sig.score += 5.0f
             sig.isExplicitMarker = true
             val matchedLine = lines.firstOrNull { it.text.contains(chapterMatch.value, ignoreCase = true) }?.text
             if (sig.title == null || !sig.isTemplateOpener) {
                 sig.title = cleanOcrTitle(matchedLine ?: chapterMatch.value)
             }
-        } else if (specialMatch != null && (bubbleCount <= 1 || isCleanNonPanelPage)) {
+        } else if (specialMatch != null && (bubbleCount <= 1 || hasSolidTitleZone)) {
             sig.score += 4.5f
             sig.isExplicitMarker = true
             if (sig.title == null) {
@@ -770,13 +1070,12 @@ object ChapterDetector {
         val hasRecap = RECAP_REGEX.containsMatchIn(rawText)
         val creditHits = CREDIT_MARKERS.count { marker -> lowerText.contains(marker) }
         if (hasRecap || creditHits >= 2) {
-            // Avoid mistaking the front-matter copyright/indicia page (pages 1..4) for Chapter 2
             val isIndiciaPage = pageIndex in 1..4 && COLLECTING_REGEX.containsMatchIn(rawText)
             if (!isIndiciaPage) {
                 sig.score += if (hasRecap && creditHits >= 1) 5.5f else 4.5f
                 sig.isRecapOrCredits = true
                 if (sig.title == null) {
-                    sig.title = extractSubtitleFromRecap(lines, titleKeywords)
+                    sig.title = extractSubtitleFromRecap(lines, titleKeywords, boilerplatePhrases, boilerplateWords)
                 }
             }
         }
@@ -818,7 +1117,7 @@ object ChapterDetector {
             if (line.normText in boilerplate && matched.add(line.normText)) {
                 hits++
             }
-            val parts = line.text.split('•', '·', '|', '/')
+            val parts = line.text.split('•', '·', '|', '/', '-')
             if (parts.size >= 2) {
                 for (part in parts) {
                     val normPart = normalizePhrase(part)
@@ -833,27 +1132,31 @@ object ChapterDetector {
 
     private fun extractUniqueTitleFromTemplatePage(
         lines: List<OcrLineInfo>,
-        boilerplate: Set<String>,
+        boilerplatePhrases: Set<String>,
+        boilerplateWords: Set<String>,
     ): String? {
-        // 1. Quoted display title (e.g. "SUPERGUARDIAN")
-        findQuotedDisplayTitle(lines)?.let { return it }
+        findQuotedDisplayTitle(lines, boilerplatePhrases, boilerplateWords)?.let { return it }
 
-        // 2. Explicit chapter/part line that is not boilerplate
         for (line in lines) {
-            if (isBoilerplateLine(line, boilerplate)) continue
+            if (isBoilerplateOrRosterLine(line, boilerplatePhrases, boilerplateWords)) continue
             if (EXPLICIT_CHAPTER_REGEX.containsMatchIn(line.text)) {
                 cleanOcrTitle(line.text)?.let { return it }
             }
         }
 
-        // 3. Largest centered non-boilerplate display line in the upper half of the page
-        return findLargeCenteredTitle(lines, boilerplate)
+        return findLargeCenteredTitle(lines, boilerplatePhrases, boilerplateWords)
     }
 
-    private fun findQuotedDisplayTitle(lines: List<OcrLineInfo>): String? {
+    private fun findQuotedDisplayTitle(
+        lines: List<OcrLineInfo>,
+        boilerplatePhrases: Set<String>,
+        boilerplateWords: Set<String>,
+    ): String? {
         val candidates = lines.mapNotNull { line ->
-            if (line.topRatio > 0.60f) return@mapNotNull null
+            // Allow quoted display titles anywhere on page (upper half OR lower half like New Avengers "WORLD EATER")
+            if (line.topRatio !in 0.04f..0.90f) return@mapNotNull null
             if (line.centerXRatio !in 0.20f..0.80f) return@mapNotNull null
+            if (isBoilerplateOrRosterLine(line, boilerplatePhrases, boilerplateWords)) return@mapNotNull null
             val match = QUOTED_TITLE_REGEX.matchEntire(line.text.trim()) ?: return@mapNotNull null
             val title = cleanOcrTitle(match.groupValues[1]) ?: return@mapNotNull null
             line.heightRatio to title
@@ -863,13 +1166,14 @@ object ChapterDetector {
 
     private fun findLargeCenteredTitle(
         lines: List<OcrLineInfo>,
-        boilerplate: Set<String>,
+        boilerplatePhrases: Set<String>,
+        boilerplateWords: Set<String>,
     ): String? {
         val candidates = lines.mapNotNull { line ->
-            if (line.topRatio > 0.55f) return@mapNotNull null
+            if (line.topRatio > 0.85f) return@mapNotNull null
             if (line.heightRatio < 0.024f) return@mapNotNull null
             if (line.centerXRatio !in 0.22f..0.78f) return@mapNotNull null
-            if (isBoilerplateLine(line, boilerplate)) return@mapNotNull null
+            if (isBoilerplateOrRosterLine(line, boilerplatePhrases, boilerplateWords)) return@mapNotNull null
             if (line.text.length !in 3..46) return@mapNotNull null
             if (COVER_PUBLISHER_REGEX.containsMatchIn(line.text)) return@mapNotNull null
             val title = cleanOcrTitle(line.text) ?: return@mapNotNull null
@@ -878,13 +1182,29 @@ object ChapterDetector {
         return candidates.maxByOrNull { it.first }?.second
     }
 
-    private fun isBoilerplateLine(line: OcrLineInfo, boilerplate: Set<String>): Boolean {
-        if (boilerplate.isEmpty()) return false
-        if (line.normText in boilerplate) return true
-        val parts = line.text.split('•', '·', '|', '/')
-        if (parts.size >= 2) {
-            val boilerplateParts = parts.count { normalizePhrase(it) in boilerplate }
-            if (boilerplateParts >= 1 && boilerplateParts * 2 >= parts.size) return true
+    private fun isBoilerplateOrRosterLine(
+        line: OcrLineInfo,
+        boilerplatePhrases: Set<String>,
+        boilerplateWords: Set<String>,
+    ): Boolean {
+        // Reject character-roster lines like "FALCON - SHANG-CHI - SUNSPOT - CANNONBALL - MANIFOLD"
+        val sepCount = line.text.count { it == '•' || it == '·' || it == '|' || it == '-' }
+        if (sepCount >= 3) return true
+
+        if (line.normText in boilerplatePhrases) return true
+
+        val parts = line.text.split('•', '·', '|', '/', '-')
+        if (parts.size >= 2 && boilerplatePhrases.isNotEmpty()) {
+            val phraseHits = parts.count { normalizePhrase(it) in boilerplatePhrases }
+            if (phraseHits >= 1 && phraseHits * 2 >= parts.size) return true
+        }
+
+        if (boilerplateWords.isNotEmpty()) {
+            val words = line.normText.split(' ').filter { it.length >= 4 }
+            if (words.isNotEmpty()) {
+                val wordHits = words.count { it in boilerplateWords }
+                if (wordHits.toFloat() / words.size.toFloat() >= 0.45f) return true
+            }
         }
         return false
     }
@@ -894,13 +1214,12 @@ object ChapterDetector {
         totalPages: Int,
         expectedIssueCount: Int?,
     ): List<DetectedChapter> {
-        var strong = signals.values
+        val strong = signals.values
             .filter { it.score >= 3.5f }
             .sortedBy { it.pageIndex }
 
         if (strong.isEmpty()) return emptyList()
 
-        // Detect back-of-book cover gallery (3+ cover/template triggers tightly bunched in final 15%)
         val backZoneStart = (totalPages * 0.85f).toInt()
         val backCovers = strong.filter { it.pageIndex >= backZoneStart && it.isCover && !it.isRecapOrCredits }
         val backGalleryStart = if (backCovers.size >= 3) {
@@ -923,10 +1242,8 @@ object ChapterDetector {
             strong
         }
 
-        // Merge nearby signals (e.g. Issue Cover at P + Roster/Title/Recap page at P+1..P+3 => ONE chapter at P!)
         var merged = mergeNearbySignals(filtered, MIN_OCR_CHAPTER_SPAN)
 
-        // If indicia gave us an expected issue count and we over-detected noisy low-score hits, tighten threshold
         if (expectedIssueCount != null && merged.size > (expectedIssueCount * 1.6f).toInt().coerceAtLeast(expectedIssueCount + 3)) {
             val stricter = filtered.filter { it.score >= 4.5f || it.isTemplateOpener || it.isExplicitMarker }
             val stricterMerged = mergeNearbySignals(stricter, MIN_OCR_CHAPTER_SPAN)
@@ -937,7 +1254,7 @@ object ChapterDetector {
 
         if (merged.size !in 2..MAX_CHAPTERS) {
             if (merged.size == 1 && merged.first().pageIndex >= MIN_OCR_CHAPTER_SPAN) {
-                // Allowed: falls through to buildChaptersFromStarts
+                // Allowed
             } else {
                 return emptyList()
             }
@@ -955,7 +1272,6 @@ object ChapterDetector {
         for (sig in sorted) {
             val prev = merged.lastOrNull()
             if (prev != null && sig.pageIndex - prev.pageIndex < minSpan) {
-                // Cover at P followed closely by Roster/Template/Recap/Title at P+1..P+3: keep P as start, borrow title!
                 val isCoverThenOpener = prev.isCover &&
                     (sig.isRecapOrCredits || sig.isTemplateOpener || sig.isExplicitMarker) &&
                     (sig.pageIndex - prev.pageIndex <= 3)
@@ -987,6 +1303,7 @@ object ChapterDetector {
         rawStarts: List<Pair<Int, String>>,
         totalPages: Int,
         source: String,
+        preserveTitlesAsIs: Boolean = false,
     ): List<DetectedChapter> {
         if (rawStarts.isEmpty() || totalPages <= 0) return emptyList()
         val sorted = rawStarts
@@ -996,7 +1313,6 @@ object ChapterDetector {
             .toMutableList()
         if (sorted.isEmpty()) return emptyList()
 
-        // Ensure page 0 is always covered with zero gaps
         val firstStart = sorted.first().first
         if (firstStart in 1..3) {
             sorted[0] = 0 to sorted[0].second
@@ -1017,6 +1333,10 @@ object ChapterDetector {
             val resolvedTitle = when {
                 rawTitle.equals("Front Matter", ignoreCase = true) ||
                     rawTitle.equals("Covers & Extras", ignoreCase = true) -> rawTitle
+                rawTitle.isNotBlank() && preserveTitlesAsIs -> {
+                    chapterNumber++
+                    rawTitle
+                }
                 rawTitle.isNotBlank() -> {
                     val num = chapterNumber++
                     val alreadyNumbered = EXPLICIT_CHAPTER_REGEX.containsMatchIn(rawTitle) ||
@@ -1094,15 +1414,18 @@ object ChapterDetector {
     private fun extractSubtitleFromRecap(
         lines: List<OcrLineInfo>,
         titleKeywords: Set<String>,
+        boilerplatePhrases: Set<String>,
+        boilerplateWords: Set<String>,
     ): String? {
         for (line in lines) {
             if (line.topRatio > 0.55f) continue
             val text = line.text.trim()
             if (text.length !in 4..48) continue
+            if (isBoilerplateOrRosterLine(line, boilerplatePhrases, boilerplateWords)) continue
             if (EXPLICIT_CHAPTER_REGEX.containsMatchIn(text)) {
                 return cleanOcrTitle(text)
             }
-            findQuotedDisplayTitle(listOf(line))?.let { return it }
+            findQuotedDisplayTitle(listOf(line), boilerplatePhrases, boilerplateWords)?.let { return it }
             if (COVER_ISSUE_NUM_REGEX.containsMatchIn(text) &&
                 titleKeywords.any { text.lowercase(Locale.ROOT).contains(it) }
             ) {
@@ -1158,4 +1481,8 @@ object ChapterDetector {
                 }
         }
     }
+
+    private val TITLE_STOP_WORDS = setOf(
+        "THE", "AND", "OF", "IN", "TO", "A", "AN", "FOR", "ON", "AT", "BY", "FROM", "PART", "CHAPTER",
+    )
 }
