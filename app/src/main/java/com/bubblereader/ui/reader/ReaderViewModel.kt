@@ -1,6 +1,7 @@
 package com.bubblereader.ui.reader
 
 import android.app.Application
+import android.content.Context
 import android.graphics.Bitmap
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.ViewModel
@@ -16,6 +17,7 @@ import com.bubblereader.data.model.ReadingDirection
 import com.bubblereader.data.model.ReadingMode
 import com.bubblereader.data.repository.ComicRepository
 import com.bubblereader.detection.BubbleSorter
+import com.bubblereader.detection.ChapterDetector
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -24,6 +26,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -155,8 +158,23 @@ class ReaderViewModel(
                             comicRepository.upgradeBubbleOrderingIfNeeded(entity, startPage)
                         }
                     }
-                    if (!entity.chaptersScanned && totalPages >= 12) {
-                        scanChapters()
+                    if (totalPages >= 12) {
+                        val scannedVersion = readChapterDetectorVersion(comicId)
+                        val needsAutoScan = !entity.chaptersScanned ||
+                            scannedVersion < ChapterDetector.CURRENT_DETECTOR_VERSION
+                        if (needsAutoScan) {
+                            val existingChapters = comicRepository.observeChaptersForComic(comicId).first()
+                            val hasManualOrExact = existingChapters.any {
+                                it.source == ChapterEntity.SOURCE_MANUAL ||
+                                    it.source == ChapterEntity.SOURCE_METADATA ||
+                                    it.source == ChapterEntity.SOURCE_FILENAME
+                            }
+                            if (hasManualOrExact) {
+                                saveChapterDetectorVersion(comicId, ChapterDetector.CURRENT_DETECTOR_VERSION)
+                            } else {
+                                scanChapters()
+                            }
+                        }
                     }
                 }
             }
@@ -518,13 +536,26 @@ class ReaderViewModel(
         chapterScanJob = viewModelScope.launch {
             _chapterScanProgress.value = ChapterScanProgress(0, totalPageCount().coerceAtLeast(1))
             try {
-                comicRepository.scanChaptersForComic(comicId) { scanned, total ->
+                val result = comicRepository.scanChaptersForComic(comicId) { scanned, total ->
                     _chapterScanProgress.value = ChapterScanProgress(scanned, total.coerceAtLeast(1))
+                }
+                if (result.isSuccess) {
+                    saveChapterDetectorVersion(comicId, ChapterDetector.CURRENT_DETECTOR_VERSION)
                 }
             } finally {
                 _chapterScanProgress.value = null
             }
         }
+    }
+
+    private fun readChapterDetectorVersion(id: Long): Int {
+        val prefs = app.getSharedPreferences(CHAPTER_SCAN_PREFS, Context.MODE_PRIVATE)
+        return prefs.getInt("comic_$id", 0)
+    }
+
+    private fun saveChapterDetectorVersion(id: Long, version: Int) {
+        val prefs = app.getSharedPreferences(CHAPTER_SCAN_PREFS, Context.MODE_PRIVATE)
+        prefs.edit().putInt("comic_$id", version).apply()
     }
 
     fun toggleChapterStartAtCurrentPage() {
@@ -556,6 +587,7 @@ class ReaderViewModel(
     }
 
     companion object {
+        private const val CHAPTER_SCAN_PREFS = "chapter_scan_versions"
         const val MIN_MAGNIFICATION: Float = 1.4f
         const val MAX_MAGNIFICATION: Float = 3.5f
         const val DEFAULT_MAGNIFICATION: Float = 3.5f

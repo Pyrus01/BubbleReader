@@ -34,6 +34,7 @@ data class ChapterEntity(
         const val SOURCE_METADATA = "METADATA"
         const val SOURCE_FILENAME = "FILENAME"
         const val SOURCE_OCR = "OCR"
+        const val SOURCE_OCR_V2 = "OCR_V2"
         const val SOURCE_VISUAL = "VISUAL"
         const val SOURCE_MANUAL = "MANUAL"
         const val SOURCE_AUTO = "AUTO"
