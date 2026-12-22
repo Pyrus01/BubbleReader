@@ -22,8 +22,8 @@ android {
         applicationId = "com.bubblereader"
         minSdk = 26
         targetSdk = 35
-        versionCode = 3
-        versionName = "2.1.0"
+        versionCode = 4
+        versionName = "2.2.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -131,4 +131,7 @@ dependencies {
     implementation("org.tensorflow:tensorflow-lite-gpu:2.16.1")
     implementation("org.tensorflow:tensorflow-lite-gpu-api:2.16.1")
     implementation("org.tensorflow:tensorflow-lite-support:0.4.4")
+
+    // On-device OCR for omnibus chapter boundary detection
+    implementation("com.google.mlkit:text-recognition:16.0.1")
 }

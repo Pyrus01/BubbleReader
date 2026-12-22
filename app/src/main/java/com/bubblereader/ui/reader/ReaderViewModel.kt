@@ -9,6 +9,7 @@ import androidx.lifecycle.viewModelScope
 import com.bubblereader.BubbleReaderApplication
 import com.bubblereader.comic.PageDimensions
 import com.bubblereader.data.db.BubbleEntity
+import com.bubblereader.data.db.ChapterEntity
 import com.bubblereader.data.db.ComicEntity
 import com.bubblereader.data.model.ProcessingStatus
 import com.bubblereader.data.model.ReadingDirection
@@ -33,6 +34,11 @@ data class LoadedPageBitmap(
     val bitmap: Bitmap,
 )
 
+data class ChapterScanProgress(
+    val scanned: Int,
+    val total: Int,
+)
+
 class ReaderViewModel(
     application: Application,
     private val comicId: Long,
@@ -49,6 +55,12 @@ class ReaderViewModel(
                 .mapValues { (_, list) -> list.sortedBy { it.orderIndex } }
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyMap())
+
+    val chapters: StateFlow<List<ChapterEntity>> = comicRepository.observeChaptersForComic(comicId)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
+
+    private val _chapterScanProgress = MutableStateFlow<ChapterScanProgress?>(null)
+    val chapterScanProgress: StateFlow<ChapterScanProgress?> = _chapterScanProgress.asStateFlow()
 
     private val _currentPage = MutableStateFlow(0)
     val currentPage: StateFlow<Int> = _currentPage.asStateFlow()
@@ -96,6 +108,7 @@ class ReaderViewModel(
     private var initializedFromComic: Boolean = false
     private var loadPageJob: Job? = null
     private var webtoonPersistPageJob: Job? = null
+    private var chapterScanJob: Job? = null
 
     init {
         viewModelScope.launch {
@@ -141,6 +154,9 @@ class ReaderViewModel(
                         viewModelScope.launch {
                             comicRepository.upgradeBubbleOrderingIfNeeded(entity, startPage)
                         }
+                    }
+                    if (!entity.chaptersScanned && totalPages >= 12) {
+                        scanChapters()
                     }
                 }
             }
@@ -497,9 +513,33 @@ class ReaderViewModel(
         }
     }
 
+    fun scanChapters() {
+        if (chapterScanJob?.isActive == true) return
+        chapterScanJob = viewModelScope.launch {
+            _chapterScanProgress.value = ChapterScanProgress(0, totalPageCount().coerceAtLeast(1))
+            try {
+                comicRepository.scanChaptersForComic(comicId) { scanned, total ->
+                    _chapterScanProgress.value = ChapterScanProgress(scanned, total.coerceAtLeast(1))
+                }
+            } finally {
+                _chapterScanProgress.value = null
+            }
+        }
+    }
+
+    fun toggleChapterStartAtCurrentPage() {
+        val total = totalPageCount()
+        val page = _currentPage.value
+        if (total <= 1 || page !in 1 until total) return
+        viewModelScope.launch {
+            comicRepository.toggleChapterStartAtPage(comicId, page, total)
+        }
+    }
+
     override fun onCleared() {
         loadPageJob?.cancel()
         webtoonPersistPageJob?.cancel()
+        chapterScanJob?.cancel()
         pageCache?.close()
         pageCache = null
         super.onCleared()

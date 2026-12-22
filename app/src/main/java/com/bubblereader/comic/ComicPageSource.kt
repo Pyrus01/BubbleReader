@@ -9,6 +9,10 @@ interface ComicPageSource : AutoCloseable {
 
     fun getPageDimensions(pageIndex: Int): PageDimensions? = null
 
+    fun getPageEntryNames(): List<String> = emptyList()
+
+    fun readComicInfoXml(): String? = null
+
     fun decodePageRegion(
         pageIndex: Int,
         srcTop: Int,

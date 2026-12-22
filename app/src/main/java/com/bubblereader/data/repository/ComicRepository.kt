@@ -7,20 +7,25 @@ import com.bubblereader.comic.ComicPageSourceFactory
 import com.bubblereader.data.db.BubbleDao
 import com.bubblereader.data.db.BubbleEntity
 import com.bubblereader.data.db.BubbleReaderDatabase
+import com.bubblereader.data.db.ChapterDao
+import com.bubblereader.data.db.ChapterEntity
 import com.bubblereader.data.db.ComicDao
 import com.bubblereader.data.db.ComicEntity
 import com.bubblereader.data.model.ProcessingStatus
 import com.bubblereader.data.model.ReadingDirection
 import com.bubblereader.data.model.ReadingMode
 import com.bubblereader.detection.BubbleSorter
+import com.bubblereader.detection.ChapterDetector
 import com.bubblereader.detection.ComicPanel
 import com.bubblereader.detection.ComicPanelDetector
 import com.bubblereader.detection.DetectedBubble
 import com.bubblereader.worker.ComicImportManager
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -34,15 +39,18 @@ class ComicRepository(
     private val bubbleDao: BubbleDao,
     private val importManager: ComicImportManager,
     private val cacheDir: File,
-    private val database: BubbleReaderDatabase? = null
+    private val database: BubbleReaderDatabase? = null,
+    private val chapterDao: ChapterDao? = database?.chapterDao(),
 ) {
 
     private val inFlightSortUpgrades: MutableSet<Long> =
         Collections.synchronizedSet(HashSet())
 
     private val comicLocks = ConcurrentHashMap<Long, Mutex>()
+    private val chapterScanLocks = ConcurrentHashMap<Long, Mutex>()
 
     private fun lockFor(comicId: Long): Mutex = comicLocks.computeIfAbsent(comicId) { Mutex() }
+    private fun chapterScanLockFor(comicId: Long): Mutex = chapterScanLocks.computeIfAbsent(comicId) { Mutex() }
 
     private suspend fun <T> runInTransaction(block: suspend () -> T): T =
         if (database != null) database.withTransaction(block) else block()
@@ -53,6 +61,9 @@ class ComicRepository(
 
     fun observeBubblesForComic(comicId: Long): Flow<List<BubbleEntity>> =
         bubbleDao.observeBubblesForComic(comicId)
+
+    fun observeChaptersForComic(comicId: Long): Flow<List<ChapterEntity>> =
+        chapterDao?.observeChaptersForComic(comicId) ?: flowOf(emptyList())
 
     suspend fun updateLastReadPage(comicId: Long, pageIndex: Int) {
         withContext(Dispatchers.IO) {
@@ -347,6 +358,109 @@ class ComicRepository(
             }
         } finally {
             inFlightSortUpgrades.remove(comic.id)
+        }
+    }
+
+    suspend fun scanChaptersForComic(
+        comicId: Long,
+        onProgress: ((scanned: Int, total: Int) -> Unit)? = null,
+    ): Result<List<ChapterEntity>> = withContext(Dispatchers.IO) {
+        val dao = chapterDao ?: return@withContext Result.success(emptyList())
+        chapterScanLockFor(comicId).withLock {
+            try {
+                val comic = comicDao.getComicById(comicId)
+                    ?: return@withLock Result.success(emptyList())
+                val source = openPageSourceOrNull(comic)
+                    ?: return@withLock Result.failure(IllegalStateException("Unable to open comic file"))
+
+                val detected = try {
+                    val existingBubbles = bubbleDao.getBubblesForComic(comicId)
+                    val bubbleCounts = existingBubbles.groupingBy { it.pageIndex }.eachCount()
+                    ChapterDetector.detect(
+                        pageSource = source,
+                        comicTitle = comic.title,
+                        bubbleCountsByPage = bubbleCounts,
+                        onProgress = onProgress,
+                    )
+                } finally {
+                    runCatching { source.close() }
+                }
+
+                val entities = detected.map { it.toEntity(comicId) }
+                val saved = runInTransaction {
+                    if (comicDao.getComicById(comicId) == null) {
+                        return@runInTransaction emptyList()
+                    }
+                    dao.replaceChaptersForComic(comicId, entities)
+                    comicDao.updateChaptersScanned(comicId, true)
+                    entities
+                }
+                Result.success(saved)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                Result.failure(t)
+            }
+        }
+    }
+
+    suspend fun toggleChapterStartAtPage(
+        comicId: Long,
+        pageIndex: Int,
+        totalPages: Int,
+        customTitle: String? = null,
+    ) = withContext(Dispatchers.IO) {
+        val dao = chapterDao ?: return@withContext
+        if (totalPages <= 1 || pageIndex !in 1 until totalPages) return@withContext
+        chapterScanLockFor(comicId).withLock {
+            runInTransaction {
+                if (comicDao.getComicById(comicId) == null) return@runInTransaction
+                val current = dao.getChaptersForComic(comicId)
+                val existingStarts = if (current.isEmpty()) {
+                    linkedMapOf(0 to "Chapter 1")
+                } else {
+                    LinkedHashMap<Int, String>().apply {
+                        for (c in current) {
+                            put(c.startPage.coerceIn(0, totalPages - 1), c.title)
+                        }
+                        if (!containsKey(0)) {
+                            put(0, "Chapter 1")
+                        }
+                    }
+                }
+
+                if (existingStarts.containsKey(pageIndex)) {
+                    existingStarts.remove(pageIndex)
+                } else {
+                    existingStarts[pageIndex] = customTitle?.trim().orEmpty()
+                }
+
+                val sortedStarts = existingStarts.entries.sortedBy { it.key }
+                if (sortedStarts.size < 2) {
+                    dao.deleteChaptersForComic(comicId)
+                } else {
+                    var autoNum = 1
+                    val updated = sortedStarts.mapIndexed { idx, (start, title) ->
+                        val end = if (idx + 1 < sortedStarts.size) {
+                            (sortedStarts[idx + 1].key - 1).coerceAtLeast(start)
+                        } else {
+                            totalPages - 1
+                        }
+                        val resolvedTitle = title.ifBlank { "Chapter $autoNum" }
+                        autoNum++
+                        ChapterEntity(
+                            comicId = comicId,
+                            chapterIndex = idx,
+                            title = resolvedTitle,
+                            startPage = start,
+                            endPage = end,
+                            source = ChapterEntity.SOURCE_MANUAL,
+                        )
+                    }
+                    dao.replaceChaptersForComic(comicId, updated)
+                }
+                comicDao.updateChaptersScanned(comicId, true)
+            }
         }
     }
 

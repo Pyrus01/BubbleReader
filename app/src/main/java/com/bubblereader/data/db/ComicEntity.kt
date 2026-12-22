@@ -23,5 +23,6 @@ data class ComicEntity(
     val lastReadPage: Int = 0,
     val isCompleted: Boolean = false,
     val bubbleSortVersion: Int = 0,
+    val chaptersScanned: Boolean = false,
     val createdAt: Long = System.currentTimeMillis()
 )

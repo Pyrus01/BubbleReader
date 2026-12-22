@@ -16,6 +16,7 @@ import kotlin.math.roundToInt
 class CbzPageSource(file: File) : ComicPageSource {
     private val zipFile: ZipFile
     private val imageEntries: List<ZipEntry>
+    private val comicInfoEntry: ZipEntry?
     private val dimensionsCache = ConcurrentHashMap<Int, PageDimensions>()
     @Volatile
     private var closed = false
@@ -23,11 +24,11 @@ class CbzPageSource(file: File) : ComicPageSource {
     init {
         val openedZip = ZipFile(file)
         try {
-            imageEntries = openedZip.entries()
-                .asSequence()
-                .filter { entry -> !entry.isDirectory && isSupportedImageEntry(entry.name) }
+            val allEntries = openedZip.entries().asSequence().filter { !it.isDirectory }.toList()
+            imageEntries = allEntries
+                .filter { entry -> isSupportedImageEntry(entry.name) }
                 .sortedWith(compareBy(NaturalSortComparator) { it.name })
-                .toList()
+            comicInfoEntry = allEntries.firstOrNull { entry -> isComicInfoEntry(entry.name) }
             zipFile = openedZip
         } catch (t: Throwable) {
             runCatching { openedZip.close() }
@@ -37,6 +38,22 @@ class CbzPageSource(file: File) : ComicPageSource {
 
     override val pageCount: Int
         get() = if (closed) 0 else imageEntries.size
+
+    override fun getPageEntryNames(): List<String> {
+        if (closed) return emptyList()
+        return imageEntries.map { it.name.replace('\\', '/') }
+    }
+
+    override fun readComicInfoXml(): String? {
+        val entry = comicInfoEntry ?: return null
+        if (closed) return null
+        return runCatching {
+            zipFile.getInputStream(entry).use { stream ->
+                val bytes = stream.readBytes()
+                if (bytes.size > MAX_COMIC_INFO_BYTES) null else bytes.toString(Charsets.UTF_8)
+            }
+        }.getOrNull()
+    }
 
     override fun getPageDimensions(pageIndex: Int): PageDimensions? {
         if (closed || pageIndex !in imageEntries.indices) return null
@@ -147,6 +164,16 @@ class CbzPageSource(file: File) : ComicPageSource {
 
     companion object {
         private val SUPPORTED_EXTENSIONS = setOf("jpg", "jpeg", "png", "webp")
+        const val MAX_COMIC_INFO_BYTES = 1024 * 1024
+
+        fun isComicInfoEntry(entryName: String): Boolean {
+            val normalized = entryName.replace('\\', '/')
+            if (normalized.startsWith("__MACOSX/") || normalized.contains("/__MACOSX/")) {
+                return false
+            }
+            val fileName = normalized.substringAfterLast('/')
+            return fileName.equals("ComicInfo.xml", ignoreCase = true)
+        }
 
         fun isSupportedImageEntry(entryName: String): Boolean {
             val normalized = entryName.replace('\\', '/')

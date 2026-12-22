@@ -12,6 +12,7 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -27,6 +28,7 @@ import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -35,43 +37,63 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.FormatListBulleted
 import androidx.compose.material.icons.automirrored.rounded.MenuBook
 import androidx.compose.material.icons.automirrored.rounded.NavigateBefore
 import androidx.compose.material.icons.automirrored.rounded.NavigateNext
+import androidx.compose.material.icons.rounded.BookmarkAdd
+import androidx.compose.material.icons.rounded.BookmarkRemove
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.FitScreen
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.ViewDay
 import androidx.compose.material.icons.rounded.ZoomIn
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ButtonGroupDefaults
 import androidx.compose.material3.ContainedLoadingIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilledTonalIconToggleButton
 import androidx.compose.material3.FloatingToolbarDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.HorizontalFloatingToolbar
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.ToggleButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
@@ -98,6 +120,7 @@ import androidx.core.view.WindowCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.bubblereader.LocalVolumeKeyController
 import com.bubblereader.VolumeKeyListener
+import com.bubblereader.data.db.ChapterEntity
 import com.bubblereader.data.model.ReadingDirection
 import com.bubblereader.data.model.ReadingMode
 import com.bubblereader.ui.theme.Spacing
@@ -122,7 +145,7 @@ private tailrec fun Context.findActivity(): Activity? = when (this) {
     else -> null
 }
 
-@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@OptIn(ExperimentalMaterial3ExpressiveApi::class, ExperimentalMaterial3Api::class)
 @Composable
 fun ReaderScreen(
     viewModel: ReaderViewModel,
@@ -130,6 +153,8 @@ fun ReaderScreen(
 ) {
     val comic by viewModel.comic.collectAsStateWithLifecycle()
     val bubblesByPage by viewModel.bubblesByPage.collectAsStateWithLifecycle()
+    val chapters by viewModel.chapters.collectAsStateWithLifecycle()
+    val chapterScanProgress by viewModel.chapterScanProgress.collectAsStateWithLifecycle()
     val currentPage by viewModel.currentPage.collectAsStateWithLifecycle()
     val activeBubbleIndex by viewModel.activeBubbleIndex.collectAsStateWithLifecycle()
     val readingMode by viewModel.readingMode.collectAsStateWithLifecycle()
@@ -145,8 +170,19 @@ fun ReaderScreen(
     val isPageLoading by viewModel.isPageLoading.collectAsStateWithLifecycle()
     val loadError by viewModel.loadError.collectAsStateWithLifecycle()
 
+    var showChaptersSheet by rememberSaveable { mutableStateOf(false) }
+
     val readingDirection = comic?.readingDirection ?: ReadingDirection.LTR
     val pageBubbles = bubblesByPage[currentPage] ?: emptyList()
+    val activeChapter = remember(chapters, currentPage) {
+        if (chapters.size < 2) {
+            null
+        } else {
+            chapters.lastOrNull { currentPage >= it.startPage && currentPage <= it.endPage }
+                ?: chapters.lastOrNull { currentPage >= it.startPage }
+                ?: chapters.firstOrNull()
+        }
+    }
     val activeBubble = if (bubbleZoomEnabled && activeBubbleIndex in pageBubbles.indices) {
         pageBubbles[activeBubbleIndex]
     } else {
@@ -645,6 +681,7 @@ fun ReaderScreen(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
+                        val chapterTag = activeChapter?.let { "${it.title} • " } ?: ""
                         val modeTag = if (readingMode == ReadingMode.WEBTOON) " • Webtoon" else ""
                         val bubbleText = if (bubbleZoomEnabled && pageBubbles.isNotEmpty()) {
                             if (activeBubbleIndex >= 0) {
@@ -658,7 +695,7 @@ fun ReaderScreen(
                             ""
                         }
                         Text(
-                            text = "Page ${currentPage + 1}/$totalPages$modeTag$bubbleText",
+                            text = "${chapterTag}Page ${currentPage + 1}/$totalPages$modeTag$bubbleText",
                             style = monoSmallStyle(),
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
@@ -784,6 +821,155 @@ fun ReaderScreen(
                                 )
                                 Spacer(modifier = Modifier.width(Spacing.s))
                                 Text("Webtoon")
+                            }
+                        }
+
+                        val scanProgress = chapterScanProgress
+                        if (scanProgress != null) {
+                            Column(verticalArrangement = Arrangement.spacedBy(Spacing.xs)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        text = "Scanning chapters…",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                    Text(
+                                        text = "${scanProgress.scanned} / ${scanProgress.total}",
+                                        style = monoLabelStyle(),
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                LinearProgressIndicator(
+                                    progress = {
+                                        (scanProgress.scanned.toFloat() / scanProgress.total.coerceAtLeast(1).toFloat())
+                                            .coerceIn(0f, 1f)
+                                    },
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                            }
+                        } else if (activeChapter != null && chapters.size >= 2) {
+                            val chapStart = activeChapter.startPage.coerceIn(0, (totalPages - 1).coerceAtLeast(0))
+                            val chapEnd = activeChapter.endPage.coerceIn(chapStart, (totalPages - 1).coerceAtLeast(chapStart))
+                            val chapPageCount = (chapEnd - chapStart + 1).coerceAtLeast(1)
+                            var chapterSliderPage by remember(currentPage, activeChapter.id, chapStart, chapEnd) {
+                                mutableFloatStateOf(currentPage.coerceIn(chapStart, chapEnd).toFloat())
+                            }
+                            val relativePage = (chapterSliderPage.roundToInt() - chapStart + 1).coerceIn(1, chapPageCount)
+                            val chapterPercent = ((relativePage.toFloat() / chapPageCount.toFloat()) * 100f).roundToInt()
+
+                            Column {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(MaterialTheme.shapes.small)
+                                        .clickable { showChaptersSheet = true }
+                                        .padding(vertical = 2.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Row(
+                                        modifier = Modifier.weight(1f),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(Spacing.xs),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.AutoMirrored.Rounded.FormatListBulleted,
+                                            contentDescription = "Open chapters list",
+                                            tint = MaterialTheme.colorScheme.secondary,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                        Text(
+                                            text = activeChapter.title,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f, fill = false),
+                                        )
+                                        Icon(
+                                            imageVector = Icons.Rounded.ChevronRight,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                    }
+                                    Spacer(modifier = Modifier.width(Spacing.s))
+                                    Text(
+                                        text = "$relativePage / $chapPageCount ($chapterPercent%)",
+                                        style = monoLabelStyle(),
+                                        color = MaterialTheme.colorScheme.secondary,
+                                        maxLines = 1,
+                                    )
+                                }
+                                if (chapPageCount > 1) {
+                                    Slider(
+                                        value = chapterSliderPage,
+                                        onValueChange = { chapterSliderPage = it },
+                                        valueRange = chapStart.toFloat()..chapEnd.toFloat(),
+                                        onValueChangeFinished = {
+                                            viewModel.jumpToPage(chapterSliderPage.roundToInt())
+                                        },
+                                        colors = SliderDefaults.colors(
+                                            thumbColor = MaterialTheme.colorScheme.secondary,
+                                            activeTrackColor = MaterialTheme.colorScheme.secondary,
+                                        ),
+                                    )
+                                } else {
+                                    LinearProgressIndicator(
+                                        progress = { 1f },
+                                        color = MaterialTheme.colorScheme.secondary,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(vertical = Spacing.s),
+                                    )
+                                }
+                            }
+                        } else if (totalPages >= 12) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = "Chapters",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(Spacing.xs),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    if (currentPage > 0) {
+                                        TextButton(
+                                            onClick = { viewModel.toggleChapterStartAtCurrentPage() },
+                                            contentPadding = PaddingValues(horizontal = Spacing.s, vertical = 2.dp),
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.BookmarkAdd,
+                                                contentDescription = null,
+                                                modifier = Modifier.size(16.dp),
+                                            )
+                                            Spacer(modifier = Modifier.width(Spacing.xs))
+                                            Text("Mark start", style = MaterialTheme.typography.labelMedium)
+                                        }
+                                    }
+                                    TextButton(
+                                        onClick = { viewModel.scanChapters() },
+                                        contentPadding = PaddingValues(horizontal = Spacing.s, vertical = 2.dp),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Refresh,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                        Spacer(modifier = Modifier.width(Spacing.xs))
+                                        Text("Scan", style = MaterialTheme.typography.labelMedium)
+                                    }
+                                }
                             }
                         }
 
@@ -978,6 +1164,175 @@ fun ReaderScreen(
                             },
                         )
                     }
+                }
+            }
+        }
+
+        if (showChaptersSheet) {
+            val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+            val totalPages = viewModel.totalPageCount().coerceAtLeast(1)
+            val isCurrentPageChapterStart = currentPage > 0 && chapters.any { it.startPage == currentPage }
+            val activeListIndex = chapters.indexOfFirst { it.id == activeChapter?.id }.coerceAtLeast(0)
+            val chapterListState = rememberLazyListState(initialFirstVisibleItemIndex = activeListIndex)
+
+            ModalBottomSheet(
+                onDismissRequest = { showChaptersSheet = false },
+                sheetState = sheetState,
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .navigationBarsPadding()
+                        .padding(horizontal = Spacing.l)
+                        .padding(bottom = Spacing.l),
+                    verticalArrangement = Arrangement.spacedBy(Spacing.m),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Chapters",
+                                style = MaterialTheme.typography.titleLargeEmphasized,
+                            )
+                            Text(
+                                text = "${chapters.size} chapters • $totalPages pages",
+                                style = monoSmallStyle(),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        FilledTonalButton(
+                            onClick = {
+                                showChaptersSheet = false
+                                viewModel.scanChapters()
+                            },
+                            enabled = chapterScanProgress == null,
+                            shapes = ButtonDefaults.shapes(),
+                            contentPadding = PaddingValues(horizontal = Spacing.m, vertical = Spacing.xs),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Refresh,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Spacer(modifier = Modifier.width(Spacing.xs))
+                            Text("Rescan", style = MaterialTheme.typography.labelMediumEmphasized)
+                        }
+                    }
+
+                    if (currentPage > 0) {
+                        OutlinedButton(
+                            onClick = { viewModel.toggleChapterStartAtCurrentPage() },
+                            modifier = Modifier.fillMaxWidth(),
+                            shapes = ButtonDefaults.shapes(),
+                        ) {
+                            Icon(
+                                imageVector = if (isCurrentPageChapterStart) {
+                                    Icons.Rounded.BookmarkRemove
+                                } else {
+                                    Icons.Rounded.BookmarkAdd
+                                },
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(modifier = Modifier.width(Spacing.s))
+                            Text(
+                                text = if (isCurrentPageChapterStart) {
+                                    "Remove chapter break at page ${currentPage + 1}"
+                                } else {
+                                    "Mark page ${currentPage + 1} as chapter start"
+                                },
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+
+                    HorizontalDivider()
+
+                    LazyColumn(
+                        state = chapterListState,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 380.dp),
+                        verticalArrangement = Arrangement.spacedBy(Spacing.xs),
+                    ) {
+                        items(
+                            items = chapters,
+                            key = { chapter -> "${chapter.id}_${chapter.startPage}" },
+                        ) { chapter ->
+                            val isSelected = chapter.id == activeChapter?.id
+                            val containerColor = if (isSelected) {
+                                MaterialTheme.colorScheme.secondaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.surfaceContainerLow
+                            }
+                            val titleColor = if (isSelected) {
+                                MaterialTheme.colorScheme.onSecondaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.onSurface
+                            }
+                            val subColor = if (isSelected) {
+                                MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.8f)
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            }
+                            Surface(
+                                shape = MaterialTheme.shapes.medium,
+                                color = containerColor,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(MaterialTheme.shapes.medium)
+                                    .clickable {
+                                        viewModel.jumpToPage(chapter.startPage)
+                                        showChaptersSheet = false
+                                    },
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = Spacing.m, vertical = Spacing.s),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(Spacing.m),
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = chapter.title,
+                                            style = MaterialTheme.typography.titleSmall,
+                                            color = titleColor,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        val rangeText = "Pages ${chapter.startPage + 1}–${chapter.endPage + 1} • ${chapter.pageCount}p"
+                                        Text(
+                                            text = if (isSelected) {
+                                                val rel = (currentPage - chapter.startPage + 1).coerceIn(1, chapter.pageCount)
+                                                "$rangeText • Reading $rel/${chapter.pageCount}"
+                                            } else {
+                                                rangeText
+                                            },
+                                            style = monoSmallStyle(),
+                                            color = subColor,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    if (isSelected) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Check,
+                                            contentDescription = "Current chapter",
+                                            tint = titleColor,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(Spacing.xs))
                 }
             }
         }

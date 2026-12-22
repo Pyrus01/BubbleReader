@@ -82,6 +82,9 @@ interface ComicDao {
     @Query("UPDATE comics SET bubbleSortVersion = :sortVersion WHERE id = :comicId")
     suspend fun updateBubbleSortVersion(comicId: Long, sortVersion: Int)
 
+    @Query("UPDATE comics SET chaptersScanned = :scanned WHERE id = :comicId")
+    suspend fun updateChaptersScanned(comicId: Long, scanned: Boolean)
+
     @Query("DELETE FROM comics WHERE id = :comicId")
     suspend fun deleteComicById(comicId: Long)
 }

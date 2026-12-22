@@ -9,8 +9,8 @@ import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 
 @Database(
-    entities = [ComicEntity::class, BubbleEntity::class],
-    version = 4,
+    entities = [ComicEntity::class, BubbleEntity::class, ChapterEntity::class],
+    version = 5,
     exportSchema = false
 )
 @TypeConverters(Converters::class)
@@ -19,6 +19,8 @@ abstract class BubbleReaderDatabase : RoomDatabase() {
     abstract fun comicDao(): ComicDao
 
     abstract fun bubbleDao(): BubbleDao
+
+    abstract fun chapterDao(): ChapterDao
 
     companion object {
         @Volatile
@@ -43,6 +45,27 @@ abstract class BubbleReaderDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_4_5: Migration = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE comics ADD COLUMN chaptersScanned INTEGER NOT NULL DEFAULT 0")
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `chapters` (" +
+                        "`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                        "`comicId` INTEGER NOT NULL, " +
+                        "`chapterIndex` INTEGER NOT NULL, " +
+                        "`title` TEXT NOT NULL, " +
+                        "`startPage` INTEGER NOT NULL, " +
+                        "`endPage` INTEGER NOT NULL, " +
+                        "`source` TEXT NOT NULL, " +
+                        "FOREIGN KEY(`comicId`) REFERENCES `comics`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE" +
+                        ")"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_chapters_comicId_startPage` ON `chapters` (`comicId`, `startPage`)"
+                )
+            }
+        }
+
         fun getInstance(context: Context): BubbleReaderDatabase {
             return instance ?: synchronized(this) {
                 instance ?: Room.databaseBuilder(
@@ -50,7 +73,7 @@ abstract class BubbleReaderDatabase : RoomDatabase() {
                     BubbleReaderDatabase::class.java,
                     "bubble_reader.db"
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
                     .build()
                     .also { instance = it }
             }

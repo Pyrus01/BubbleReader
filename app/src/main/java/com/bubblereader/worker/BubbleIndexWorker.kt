@@ -36,6 +36,7 @@ import com.bubblereader.data.repository.ModelRepository
 import com.bubblereader.detection.BubbleDetector
 import com.bubblereader.detection.BubbleDetectorManager
 import com.bubblereader.detection.BubbleSorter
+import com.bubblereader.detection.ChapterDetector
 import com.bubblereader.detection.ComicPanelDetector
 import com.bubblereader.detection.DetectedBubble
 import java.io.File
@@ -455,12 +456,40 @@ class BubbleIndexWorker(
                     return SingleComicOutcome.COMPLETED_OR_SKIPPED
                 }
 
+                val chapterDao = db.chapterDao()
+                val detectedChapters = if (!isStopped &&
+                    requestedAbortComicId.get() != comicId &&
+                    chapterDao.countChaptersForComic(comicId) == 0
+                ) {
+                    try {
+                        val bubbleCounts = bubbleDao.getBubblesForComic(comicId)
+                            .groupingBy { it.pageIndex }
+                            .eachCount()
+                        ChapterDetector.detect(
+                            pageSource = source,
+                            comicTitle = comic.title,
+                            bubbleCountsByPage = bubbleCounts,
+                        ).map { it.toEntity(comicId) }
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (t: Throwable) {
+                        Log.w(TAG, "Chapter scan failed for comic $comicId", t)
+                        null
+                    }
+                } else {
+                    null
+                }
+
                 db.withTransaction {
                     val currentComic = comicDao.getComicById(comicId)
                     if (currentComic != null &&
                         currentComic.processingStatus == ProcessingStatus.PROCESSING &&
                         requestedAbortComicId.get() != comicId
                     ) {
+                        if (detectedChapters != null) {
+                            chapterDao.replaceChaptersForComic(comicId, detectedChapters)
+                            comicDao.updateChaptersScanned(comicId, true)
+                        }
                         comicDao.updateProgress(
                             comicId = comicId,
                             status = ProcessingStatus.READY,
